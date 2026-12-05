@@ -6,7 +6,7 @@
 - **开发者**：zcagz
 - **博客**：<https://byzc.rf.gd>
 - **当前版本**：1.0.0
-- **许可**：MIT（第三方组件另见 [NOTICE](LICENSE)）
+- **许可**：GPLv3
 
 ---
 
