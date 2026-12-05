@@ -6,7 +6,7 @@
 - **开发者**：zcagz
 - **博客**：<https://byzc.rf.gd>
 - **当前版本**：1.0.0
-- **许可**：GPLv3
+- **许可**：GPLv3（第三方组件另见文末说明）
 
 ---
 
@@ -24,10 +24,10 @@
 
 ## 截图
 
- ![安装过程](http://byzc.rf.gd/img/1.png)
-  ![安装过程](http://byzc.rf.gd/img/2.png)
-   ![安装过程](http://byzc.rf.gd/img/3.png)
-    ![安装过程](http://byzc.rf.gd/img/4.png)
+![安装过程](http://byzc.rf.gd/img/1.png)
+![安装过程](http://byzc.rf.gd/img/2.png)
+![安装过程](http://byzc.rf.gd/img/3.png)
+![安装过程](http://byzc.rf.gd/img/4.png)
 
 ## 快速开始
 
@@ -126,9 +126,11 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 
 ## 许可
 
-本项目采用 [MIT 许可](LICENSE)。
+本项目采用 [GNU General Public License v3.0](LICENSE)（GPLv3）发布。
+你可以自由使用、修改和再分发本软件，但分发时必须同样以 GPLv3 开源，
+并提供完整的源代码。
 
-第三方组件：
+第三方组件（各自遵循其原有许可，不受本项目 GPLv3 影响）：
 
 - **Inno Setup** © 1997-2026 Jordan Russell, © 2000-2026 Martijn Laan —
   [Inno Setup License](https://jrsoftware.org/isinfo.php)
