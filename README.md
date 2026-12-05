@@ -24,7 +24,10 @@
 
 ## 截图
 
-> 待补充。可在 `docs/screenshots/` 放置截图后在此引用。
+ ![安装过程](http://byzc.rf.gd/img/1.png)
+  ![安装过程](http://byzc.rf.gd/img/2.png)
+   ![安装过程](http://byzc.rf.gd/img/3.png)
+    ![安装过程](http://byzc.rf.gd/img/4.png)
 
 ## 快速开始
 
