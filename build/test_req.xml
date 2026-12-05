@@ -1,0 +1,18 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- InnoPack 命令行打包示例。用法：InnoPack.exe 加上 build 参数再跟本文件路径。 -->
+<req name="演示程序 DemoApp" version="1.0.0"
+     publisher="zcagz" email="support@example.com"
+     copyright="Copyright (C) 2026 zcagz. All rights reserved."
+     publisherUrl="https://byzc.rf.gd" supportUrl="https://byzc.rf.gd"
+     output="D:\工作区\setup\build\out"
+     mainexe="DemoApp.exe" group="演示程序"
+     format="exe" langs="chs,en,ja"
+     desktop="true" startmenu="true">
+  <add path="D:\工作区\setup\build\demo\DemoApp.exe" folder="false" />
+  <add path="D:\工作区\setup\build\demo\licenses" folder="true" />
+  <license>演示程序 用户许可协议
+
+1. 本示例仅用于演示 InnoPack 的打包功能。
+2. 你可以自由修改本文件中的参数后重新打包。
+3. 本软件按“现状”提供，作者不承担由此产生的任何责任。</license>
+</req>
