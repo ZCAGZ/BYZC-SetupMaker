@@ -69,9 +69,6 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 
 都没有时，界面里的「检测环境完整性」→「手动安装环境」可以一键下载。
 
-> **本仓库不含 Inno Setup 与 WiX 的二进制文件**（第三方产品，体量较大），
-> `.gitignore` 已排除。语言文件保留在 `Compiler\Languages\`。
-
 ## 命令行打包
 
 `BYZCSetupMaker.exe --build 参数文件.xml`，示例见 [`build/test_req.xml`](build/test_req.xml)。
@@ -129,6 +126,8 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 本项目采用 [GNU General Public License v3.0](LICENSE)（GPLv3）发布。
 你可以自由使用、修改和再分发本软件，但分发时必须同样以 GPLv3 开源，
 并提供完整的源代码。
+
+Assisted-by: Deepseek v4.1
 
 第三方组件（各自遵循其原有许可，不受本项目 GPLv3 影响）：
 
