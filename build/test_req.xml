@@ -1,18 +1,22 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<!-- InnoPack 命令行打包示例。用法：InnoPack.exe 加上 build 参数再跟本文件路径。 -->
+<!-- BYZCSetupMaker 命令行打包示例。用法：在本文件夹的上一层（即放有
+     BYZCSetupMaker.exe 的目录）执行 BYZCSetupMaker.exe 加上 build 参数，
+     再跟本文件路径，例如 build\test_req.xml。
+     注意：output、以及 <add path=...> 的源路径都要写绝对路径。
+     Inno Setup 脚本在程序生成的临时工作目录里编译，相对路径会按那里解析。 -->
 <req name="演示程序 DemoApp" version="1.0.0"
      publisher="zcagz" email="support@example.com"
      copyright="Copyright (C) 2026 zcagz. All rights reserved."
      publisherUrl="https://byzc.rf.gd" supportUrl="https://byzc.rf.gd"
-     output="D:\工作区\setup\build\out"
+     output="D:\out"
      mainexe="DemoApp.exe" group="演示程序"
      format="exe" langs="chs,en,ja"
      desktop="true" startmenu="true">
-  <add path="D:\工作区\setup\build\demo\DemoApp.exe" folder="false" />
-  <add path="D:\工作区\setup\build\demo\licenses" folder="true" />
+  <add path="D:\files\DemoApp.exe" folder="false" />
+  <add path="D:\files\licenses" folder="true" />
   <license>演示程序 用户许可协议
 
-1. 本示例仅用于演示 InnoPack 的打包功能。
-2. 你可以自由修改本文件中的参数后重新打包。
+1. 本示例仅用于演示 BYZCSetupMaker 的打包功能。
+2. 把 output 与两个 add 的路径改成你自己的目录即可。
 3. 本软件按“现状”提供，作者不承担由此产生的任何责任。</license>
 </req>

@@ -1046,7 +1046,21 @@ namespace InnoPack
         }
 
         // ---------------------------------------------------- 查找编译器
+        /// <summary>用户在设置里手动指定的 ISCC.exe 路径（空表示自动查找）</summary>
+        public static string CustomIscc = "";
+        /// <summary>用户在设置里手动指定的 wix.dll 路径（空表示自动查找）</summary>
+        public static string CustomWixDll = "";
+        /// <summary>用户在设置里手动指定的 dotnet.exe 路径（空表示自动查找）</summary>
+        public static string CustomDotnet = "";
+
+        /// <summary>用户指定的路径优先；无效则回退到自动查找</summary>
         public static string FindIscc()
+        {
+            if (!string.IsNullOrEmpty(CustomIscc) && File.Exists(CustomIscc)) return CustomIscc;
+            return FindIsccAuto();
+        }
+
+        static string FindIsccAuto()
         {
             try
             {
@@ -1159,6 +1173,18 @@ namespace InnoPack
             throw new IOException("无法创建临时工作目录，已尝试：\r\n" + diag.ToString());
         }
 
+        /// <summary>\u76ee\u6807\u6587\u4ef6\u662f\u5426\u88ab\u5176\u4ed6\u7a0b\u5e8f\u5360\u7528\uff08\u635f\u574f\u7684\u60c5\u51b5\u4e5f\u7b97\u4f5c\u5360\u7528\uff09</summary>
+        static bool IsFileLocked(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    return false;
+            }
+            catch { return true; }
+        }
+
         public BuildResult Build(PackageRequest r, LogHandler log)
         {
             BuildResult result = new BuildResult();
@@ -1217,9 +1243,24 @@ namespace InnoPack
                 // 软件名称通过 ISPP 的 --define 传入，脚本中以 {#APPN} 引用：
                 // 这样中文、空格、引号都不会与 [Icons] 字段的引号冲突
                 string define = "\"" + "--define=APPN=" + r.AppName + "\"";
-                ProcessStartInfo psi = new ProcessStartInfo(iscc, "/O\"" + outDir + "\" /F\"" + r.OutputBaseName + "\" " + define + " " + "\"" + result.IssFile + "\"");
+                // 若目标文件正被占用（例如上一次的安装程序还开着，或被杀毒软件扫描），
+                // 换一个带时间戳的文件名，避免整个打包流程失败。
+                string baseName = r.OutputBaseName;
+                string setupPath = System.IO.Path.Combine(outDir, baseName + ".exe");
+                if (IsFileLocked(setupPath))
+                {
+                    string alt = baseName + "_" + DateTime.Now.ToString("HHmmss");
+                    log("\u76ee\u6807\u6587\u4ef6\u6b63\u88ab\u5360\u7528\uff0c\u6539\u4e3a\u8f93\u51fa\uff1a" + alt + ".exe");
+                    baseName = alt;
+                    result.SetupExe = System.IO.Path.Combine(outDir, baseName + ".exe");
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo(iscc, "/O\"" + outDir + "\" /F\"" + baseName + "\" " + define + " " + "\"" + result.IssFile + "\"");
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
+                psi.WorkingDirectory = workDir;
+                psi.EnvironmentVariables["TEMP"] = workDir;
+                psi.EnvironmentVariables["TMP"] = workDir;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.Default;
@@ -1397,30 +1438,38 @@ namespace InnoPack
         /// <summary>查找 WiX CLI：优先内置 Compiler\WiX\wix.dll（配合系统 dotnet 运行）</summary>
         public static string[] FindWix()
         {
+            // 用户手动指定优先
+            if (!string.IsNullOrEmpty(CustomWixDll) && File.Exists(CustomWixDll))
+            {
+                string dn = !string.IsNullOrEmpty(CustomDotnet) && File.Exists(CustomDotnet)
+                    ? CustomDotnet : FindDotnet();
+                return new string[] { dn, CustomWixDll };
+            }
+
             string wixDll = FindInCompiler("WiX");
             if (wixDll == null) return null;
             wixDll = System.IO.Path.Combine(wixDll, "wix.dll");
             if (!File.Exists(wixDll)) return null;
+            return new string[] { FindDotnet(), wixDll };
+        }
 
-            string dotnet = null;
+        static string FindDotnet()
+        {
+            if (!string.IsNullOrEmpty(CustomDotnet) && File.Exists(CustomDotnet)) return CustomDotnet;
             string pf = Environment.GetEnvironmentVariable("ProgramFiles");
             if (!string.IsNullOrEmpty(pf))
             {
                 string p = System.IO.Path.Combine(pf, "dotnet", "dotnet.exe");
-                if (File.Exists(p)) dotnet = p;
+                if (File.Exists(p)) return p;
             }
-            if (dotnet == null)
+            foreach (string env in new string[] { "ProgramW6432", "ProgramFiles(x86)" })
             {
-                foreach (string env in new string[] { "ProgramW6432", "ProgramFiles(x86)" })
-                {
-                    string baseDir = Environment.GetEnvironmentVariable(env);
-                    if (string.IsNullOrEmpty(baseDir)) continue;
-                    string p = System.IO.Path.Combine(baseDir, "dotnet", "dotnet.exe");
-                    if (File.Exists(p)) { dotnet = p; break; }
-                }
+                string baseDir = Environment.GetEnvironmentVariable(env);
+                if (string.IsNullOrEmpty(baseDir)) continue;
+                string p = System.IO.Path.Combine(baseDir, "dotnet", "dotnet.exe");
+                if (File.Exists(p)) return p;
             }
-            if (dotnet == null) dotnet = "dotnet.exe"; // 交给 PATH 查找
-            return new string[] { dotnet, wixDll };
+            return "dotnet.exe"; // 交给 PATH 查找
         }
 
         /// <summary>根据“软件名 + 发布者”生成稳定的 UpgradeCode（同软件的不同版本共用，便于升级）</summary>
@@ -1969,8 +2018,9 @@ namespace InnoPack
     {
         public const string AppNameZh = "BYZCSetupMaker";
         public const string AppNameEn = "BYZCSetupMaker";
-        public const string Version = "1.0.0";
+        public const string Version = "1.0.1";
         public const string Author = "zcagz";
+        public const string Email = "xk477@qq.com";
         public const string Blog = "byzc.rf.gd";
         public const string BlogUrl = "https://byzc.rf.gd";
         public const string Copyright = "Copyright (C) 2026 zcagz. All rights reserved.";
@@ -2010,6 +2060,478 @@ namespace InnoPack
         }
     }
 
+    // ============================================================ 动效基础（缓动 + 圆角 + 图标 + 动画按钮）
+    /// <summary>
+    /// 极简缓动引擎。所有动画都是「从 A 单调走到 B」，用 EaseOutCubic 这类单调函数收尾，
+    /// 数学上不会越过终点再退回来，所以视觉上绝不回弹。
+    /// </summary>
+    internal static class Anim
+    {
+        /// <summary>单调减速曲线：起步快、越接近终点越慢，全程不过冲</summary>
+        public static double EaseOutCubic(double t)
+        {
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            double u = 1 - t;
+            return 1 - u * u * u;
+        }
+
+        /// <summary>二次缓入缓出，同样是单调函数</summary>
+        public static double EaseInOutQuad(double t)
+        {
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            return t < 0.5 ? 2 * t * t : 1 - Math.Pow(-2 * t + 2, 2) / 2;
+        }
+
+        public static int Lerp(int a, int b, double t) { return (int)Math.Round(a + (b - a) * t); }
+        public static float LerpF(float a, float b, double t) { return (float)(a + (b - a) * t); }
+
+        /// <summary>
+        /// 可分离盒式模糊：先横后竖各跑一遍，O(n) 于像素数。
+        /// 用法是「先缩小再模糊再放大」，所以即使跑三遍也很便宜。
+        /// </summary>
+        public static Bitmap Blur(Bitmap src, int radius, int passes)
+        {
+            if (src == null || radius <= 0 || passes <= 0) return src;
+            Bitmap work = (Bitmap)src.Clone();
+            int w = work.Width, h = work.Height;
+            if (w <= 2 || h <= 2) { work.Dispose(); return src; }
+
+            BitmapData bd = work.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            int stride = bd.Stride;
+            byte[] buf = new byte[stride * h];
+            Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+            int r = Math.Max(1, radius);
+
+            for (int pass = 0; pass < passes; pass++)
+            {
+                // 横向
+                byte[] tmp = new byte[buf.Length];
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    int sa = 0, sr = 0, sg = 0, sb = 0;
+                    int cnt = 0;
+                    // 先装填窗口 [0, r]
+                    for (int k = -r; k <= r; k++)
+                    {
+                        int x = Math.Max(0, Math.Min(w - 1, k));
+                        int o = row + x * 4;
+                        sb += buf[o]; sg += buf[o + 1]; sr += buf[o + 2]; sa += buf[o + 3]; cnt++;
+                    }
+                    for (int x = 0; x < w; x++)
+                    {
+                        int o = row + x * 4;
+                        tmp[o] = (byte)(sb / cnt); tmp[o + 1] = (byte)(sg / cnt);
+                        tmp[o + 2] = (byte)(sr / cnt); tmp[o + 3] = (byte)(sa / cnt);
+                        // 滑出 x-r，滑入 x+r+1
+                        int xo = Math.Max(0, Math.Min(w - 1, x - r));
+                        int xi = Math.Max(0, Math.Min(w - 1, x + r + 1));
+                        int po = row + xo * 4, pi = row + xi * 4;
+                        sb += buf[pi] - buf[po]; sg += buf[pi + 1] - buf[po + 1];
+                        sr += buf[pi + 2] - buf[po + 2]; sa += buf[pi + 3] - buf[po + 3];
+                    }
+                }
+                // 纵向
+                for (int x = 0; x < w; x++)
+                {
+                    int sa = 0, sr = 0, sg = 0, sb = 0;
+                    int cnt = 0;
+                    for (int k = -r; k <= r; k++)
+                    {
+                        int y = Math.Max(0, Math.Min(h - 1, k));
+                        int o = y * stride + x * 4;
+                        sb += tmp[o]; sg += tmp[o + 1]; sr += tmp[o + 2]; sa += tmp[o + 3]; cnt++;
+                    }
+                    for (int y = 0; y < h; y++)
+                    {
+                        int o = y * stride + x * 4;
+                        buf[o] = (byte)(sb / cnt); buf[o + 1] = (byte)(sg / cnt);
+                        buf[o + 2] = (byte)(sr / cnt); buf[o + 3] = (byte)(sa / cnt);
+                        int yo = Math.Max(0, Math.Min(h - 1, y - r));
+                        int yi = Math.Max(0, Math.Min(h - 1, y + r + 1));
+                        int po = yo * stride + x * 4, pi = yi * stride + x * 4;
+                        sb += tmp[pi] - tmp[po]; sg += tmp[pi + 1] - tmp[po + 1];
+                        sr += tmp[pi + 2] - tmp[po + 2]; sa += tmp[pi + 3] - tmp[po + 3];
+                    }
+                }
+            }
+            Marshal.Copy(buf, 0, bd.Scan0, buf.Length);
+            work.UnlockBits(bd);
+            return work;
+        }
+
+        /// <summary>
+        /// 把源图缩到 1/scale 后模糊再放大回来——这是业界常用的「低成本近似高斯」做法。
+        /// strength 0..1，0 表示不模糊。
+        /// </summary>
+        public static void DrawBlurred(Graphics g, Bitmap src, Rectangle dest, double strength)
+        {
+            if (src == null || dest.Width <= 0 || dest.Height <= 0) return;
+            if (strength <= 0.001) { g.DrawImage(src, dest); return; }
+
+            int scale = strength > 0.55 ? 5 : (strength > 0.25 ? 4 : 3);
+            int sw = Math.Max(2, src.Width / scale);
+            int sh = Math.Max(2, src.Height / scale);
+
+            using (Bitmap small = new Bitmap(sw, sh, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics sg = Graphics.FromImage(small))
+                {
+                    sg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    sg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    sg.DrawImage(src, new Rectangle(0, 0, sw, sh));
+                }
+                int radius = Math.Max(1, (int)Math.Round(strength * 3.2));
+                using (Bitmap blurred = Blur(small, radius, 2))
+                {
+                    InterpolationMode old = g.InterpolationMode;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(blurred, dest);
+                    g.InterpolationMode = old;
+                }
+            }
+        }
+
+        public static Color LerpColor(Color a, Color b, double t)
+        {
+            return Color.FromArgb(Lerp(a.A, b.A, t), Lerp(a.R, b.R, t), Lerp(a.G, b.G, t), Lerp(a.B, b.B, t));
+        }
+
+        /// <summary>圆角矩形路径（半径上限为短边一半，避免退化）</summary>
+        public static GraphicsPath Round(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = Math.Max(0, Math.Min(radius, Math.Min(r.Width, r.Height) / 2)) * 2;
+            if (d <= 1) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d - 1, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d - 1, r.Bottom - d - 1, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d - 1, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static void Fill(Graphics g, Rectangle r, int radius, Color color)
+        {
+            if (r.Width <= 0 || r.Height <= 0 || color.A == 0) return;
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Round(r, radius))
+            using (SolidBrush b = new SolidBrush(color)) g.FillPath(b, p);
+            g.SmoothingMode = old;
+        }
+
+        public static void Stroke(Graphics g, Rectangle r, int radius, Color color, float width)
+        {
+            if (r.Width <= 0 || r.Height <= 0 || color.A == 0) return;
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rr = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
+            using (GraphicsPath p = Round(rr, radius))
+            using (Pen pen = new Pen(color, width)) g.DrawPath(pen, p);
+            g.SmoothingMode = old;
+        }
+    }
+
+    /// <summary>按进度画出矢量图标（齿轮/地球/三横线/对勾/关闭/转圈）</summary>
+    internal static class AnimIcon
+    {
+        public enum Kind { Gear, Lang, Menu, Check, Close, Spinner }
+
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr h);
+
+        /// <summary>把图标渲染成一个 Icon 对象（用于窗体的 .Icon 属性）；失败返回 null</summary>
+        public static Icon Make(Kind kind, int size, double progress, Color color)
+        {
+            if (size <= 0) return null;
+            Icon result = null;
+            using (Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp)) Draw(g, kind, new Rectangle(0, 0, size, size), progress, color);
+                IntPtr h = bmp.GetHicon();
+                try
+                {
+                    using (Icon tmp = Icon.FromHandle(h)) result = (Icon)tmp.Clone();
+                }
+                catch { result = null; }
+                finally { DestroyIcon(h); }
+            }
+            return result;
+        }
+
+        public static void Draw(Graphics g, Kind kind, Rectangle r, double progress, Color color)
+        {
+            if (progress <= 0) return;
+            SmoothingMode oldMode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            int a = (int)Math.Round(255 * Math.Min(1, progress));
+            Color c = Color.FromArgb(a, color.R, color.G, color.B);
+            float s = Math.Min(r.Width, r.Height);
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+
+            using (SolidBrush brush = new SolidBrush(c))
+            using (Pen pen = new Pen(c, Math.Max(1.2f, s / 13f)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+
+                switch (kind)
+                {
+                    case Kind.Gear:
+                        {
+                            // 折线逼近齿轮外形；半径随进度从 0.88 长到 1.0，只放大不回缩，同时缓慢转 30°
+                            float ro = s * 0.31f * (float)(0.88 + 0.12 * Math.Min(1, progress));
+                            float ri = s * 0.225f;
+                            const int teeth = 8;
+                            double rot = (-90 + 360.0 * 0.30 * progress) * Math.PI / 180;
+                            PointF[] pts = new PointF[teeth * 2];
+                            for (int i = 0; i < teeth * 2; i++)
+                            {
+                                double ang = rot + i * Math.PI / teeth;
+                                float rr = (i % 2 == 0) ? ro : ri;
+                                pts[i] = new PointF(cx + (float)Math.Cos(ang) * rr, cy + (float)Math.Sin(ang) * rr);
+                            }
+                            g.FillPolygon(brush, pts);
+                        }
+                        break;
+
+                    case Kind.Lang:
+                        {
+                            g.DrawEllipse(pen, cx - s * 0.30f, cy - s * 0.30f, s * 0.60f, s * 0.60f);
+                            g.DrawArc(pen, cx - s * 0.12f, cy - s * 0.30f, s * 0.24f, s * 0.60f, 90, 180);
+                            g.DrawArc(pen, cx - s * 0.12f, cy - s * 0.30f, s * 0.24f, s * 0.60f, -90, 180);
+                            g.DrawLine(pen, cx - s * 0.27f, cy, cx + s * 0.27f, cy);
+                        }
+                        break;
+
+                    case Kind.Menu:
+                        {
+                            float w = s * 0.52f, x0 = cx - w / 2, gap = s * 0.17f;
+                            for (int i = 0; i < 3; i++)
+                            {
+                                float len = (float)Math.Min(1, Math.Max(0, progress * 1.8 - i * 0.25));
+                                if (len <= 0) continue;
+                                g.DrawLine(pen, x0, cy + (i - 1) * gap, x0 + w * len, cy + (i - 1) * gap);
+                            }
+                        }
+                        break;
+
+                    case Kind.Check:
+                        {
+                            float x0 = cx - s * 0.24f, y0 = cy + s * 0.02f;
+                            float x1 = cx - s * 0.06f, y1 = cy + s * 0.19f;
+                            float x2 = cx + s * 0.26f, y2 = cy - s * 0.21f;
+                            if (progress < 0.42)
+                            {
+                                double t = progress / 0.42;
+                                g.DrawLine(pen, x0, y0, Anim.LerpF(x0, x1, t), Anim.LerpF(y0, y1, t));
+                            }
+                            else
+                            {
+                                g.DrawLine(pen, x0, y0, x1, y1);
+                                double t = (progress - 0.42) / 0.58;
+                                g.DrawLine(pen, x1, y1, Anim.LerpF(x1, x2, t), Anim.LerpF(y1, y2, t));
+                            }
+                        }
+                        break;
+
+                    case Kind.Close:
+                        {
+                            float k = s * 0.21f;
+                            g.DrawLine(pen, cx - k, cy - k, cx + k, cy + k);
+                            if (progress > 0.4)
+                            {
+                                double t = (progress - 0.4) / 0.6;
+                                g.DrawLine(pen, cx + k, cy - k, Anim.LerpF(cx + k, cx - k, t), Anim.LerpF(cy - k, cy + k, t));
+                            }
+                        }
+                        break;
+
+                    case Kind.Spinner:
+                        {
+                            float rad = s * 0.28f;
+                            double start = progress * Math.PI * 2;
+                            for (int i = 0; i < 8; i++)
+                            {
+                                double ang = start + i * Math.PI / 4;
+                                int alpha = Math.Max(0, 255 - i * 30);
+                                if (alpha < 16) continue;
+                                float px = cx + (float)Math.Cos(ang) * rad;
+                                float py = cy + (float)Math.Sin(ang) * rad;
+                                using (SolidBrush b = new SolidBrush(Color.FromArgb(alpha, color.R, color.G, color.B)))
+                                    g.FillEllipse(b, px - s * 0.05f, py - s * 0.05f, s * 0.10f, s * 0.10f);
+                            }
+                        }
+                        break;
+                }
+            }
+            g.SmoothingMode = oldMode;
+        }
+    }
+
+    /// <summary>开启双缓冲的面板：滑入动画每帧重绘时不会闪</summary>
+    internal class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+    }
+
+    /// <summary>
+    /// 动画按钮：悬停/按下时底色在 120ms 内平滑过渡到目标色并停住（位移量为 0，不回弹）。
+    /// 也支持只用图标（齿轮、地球）。
+    /// </summary>
+    internal class FlatBtn : Button
+    {
+        static readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 16 };
+        static readonly List<FlatBtn> active = new List<FlatBtn>();
+
+        const double HoverMs = 120, PressMs = 90;
+
+        double hoverTarget, pressTarget, hoverStart, pressStart, hoverAt, pressAt;
+        double hover, press;
+
+        Color normal, hoverColor, pressColor, fore = Color.Black;
+        Color border = Color.Transparent;
+        bool hasNormal, hasHover, hasPress;
+        int radius = 6;
+        AnimIcon.Kind? iconKind;
+
+        static FlatBtn()
+        {
+            clock.Tick += delegate
+            {
+                List<FlatBtn> list = new List<FlatBtn>(active);
+                foreach (FlatBtn b in list)
+                {
+                    if (b.IsDisposed) { active.Remove(b); continue; }
+                    b.Step();
+                }
+            };
+        }
+
+        public FlatBtn()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            UseVisualStyleBackColor = false;
+            Cursor = Cursors.Hand;
+            MouseEnter += delegate { AnimateTo(ref hover, ref hoverTarget, ref hoverStart, ref hoverAt, 1, HoverMs); };
+            MouseLeave += delegate
+            {
+                AnimateTo(ref hover, ref hoverTarget, ref hoverStart, ref hoverAt, 0, HoverMs);
+                AnimateTo(ref press, ref pressTarget, ref pressStart, ref pressAt, 0, PressMs);
+            };
+            MouseDown += delegate { AnimateTo(ref press, ref pressTarget, ref pressStart, ref pressAt, 1, PressMs); };
+            MouseUp += delegate { AnimateTo(ref press, ref pressTarget, ref pressStart, ref pressAt, 0, PressMs); };
+        }
+
+        void AnimateTo(ref double cur, ref double target, ref double start, ref double at, double to, double ms)
+        {
+            if (target == to) return;
+            start = cur;          // 从当前进度继续，中途改变方向也不会跳
+            target = to;
+            at = Environment.TickCount + ms;
+            if (!active.Contains(this)) active.Add(this);
+            if (!clock.Enabled) clock.Start();
+        }
+
+        void Step()
+        {
+            int now = Environment.TickCount;
+            bool busy = StepOne(ref hover, hoverTarget, hoverStart, hoverAt, now, HoverMs);
+            busy |= StepOne(ref press, pressTarget, pressStart, pressAt, now, PressMs);
+            Invalidate();
+            if (!busy) active.Remove(this);
+        }
+
+        static bool StepOne(ref double cur, double target, double start, double at, int now, double ms)
+        {
+            double left = at - now;
+            if (left <= 0) { cur = target; return false; }
+            double t = 1 - left / ms;
+            cur = start + (target - start) * Anim.EaseOutCubic(t);
+            return true;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            // 先把整块区域刷成父容器的底色，自己负责所有像素（Button 自带的边框/底纹不会露出来）
+            Color backdrop = BaseColor();
+            using (SolidBrush bg = new SolidBrush(backdrop)) g.FillRectangle(bg, ClientRectangle);
+            if (Parent != null) { }
+
+            Color back = BaseColor();
+            if (hasHover && hover > 0) back = Anim.LerpColor(back, hoverColor, hover);
+            if (hasPress && press > 0) back = Anim.LerpColor(back, pressColor, press);
+
+            Rectangle r = new Rectangle(0, 0, Width, Height);
+            if (back.A > 0) Anim.Fill(g, r, radius, back);
+            if (border.A > 0) Anim.Stroke(g, r, radius, border, 1f);
+
+            if (iconKind.HasValue)
+            {
+                float s = Math.Min(Width, Height) * 0.72f;
+                Rectangle ir = new Rectangle((int)((Width - s) / 2f), (int)((Height - s) / 2f), (int)s, (int)s);
+                AnimIcon.Draw(g, iconKind.Value, ir, 1, fore);
+            }
+            else
+            {
+                Color fc = fore;
+                if (!Enabled) fc = Anim.LerpColor(fore, backdrop, 0.55);
+                TextRenderer.DrawText(g, Text, Font, r, fc,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+        }
+
+        /// <summary>外观底色：非透明就用自己设定的色，透明时取父容器颜色（避免黑边）</summary>
+        Color BaseColor()
+        {
+            if (hasNormal && normal.A != 0) return normal;
+            if (BackColor.A != 0) return BackColor;
+            return ParentBack();
+        }
+
+        Color ParentBack()
+        {
+            try
+            {
+                if (Parent != null && Parent.BackColor.A != 0) return Parent.BackColor;
+                if (Parent != null && Parent.Parent != null) return Parent.Parent.BackColor;
+            }
+            catch { }
+            return Color.White;
+        }
+
+        public void SetColors(Color n, Color h, Color p, Color text)
+        {
+            normal = n; hoverColor = h; pressColor = p; fore = text;
+            hasNormal = true; hasHover = true; hasPress = true;
+            BackColor = n;
+            Invalidate();
+        }
+
+        /// <summary>只给文字着色，底色沿用父容器的（用于图标按钮）</summary>
+        public void SetTextColor(Color c) { fore = c; Invalidate(); }
+        public void SetBorderColor(Color c) { border = c; Invalidate(); }
+        public void SetIcon(AnimIcon.Kind k) { iconKind = k; Invalidate(); }
+
+        public int Radius { get { return radius; } set { radius = value; Invalidate(); } }
+    }
+
     public class MainForm : Form
     {
         readonly Color Accent = Color.FromArgb(0, 99, 177);
@@ -2025,8 +2547,8 @@ namespace InnoPack
 
         readonly List<Label> stepLabels = new List<Label>();
 
-        Panel header, nav, content, footer;
-        Button btnNext, btnPrev, btnCancel;
+        Panel nav, content, footer;
+        FlatBtn btnNext, btnPrev, btnCancel;
         Label lblTitle;
         TableLayoutPanel stepList;
 
@@ -2060,12 +2582,14 @@ namespace InnoPack
         Button btnBrowseOutput;
         ProgressBar progress;
         Button btnOpenOut;
+
+        // 第 1 步的次要操作按钮（可空）——主题里的控件处理通过 FlatBtn 类型分支照顾
         Button btnGetEnv;      // 环境缺失时显示的“下载环境”按钮
         bool autoStarted;
         string builtSetup;
-        Button hdrGear;
-        Button hdrAbout;
-        Button btnLang;
+        FlatBtn hdrGear;
+        FlatBtn hdrAbout;
+        Label navCredit;
         PictureBox hdrLogo;
         AdvancedOptions adv = new AdvancedOptions();
 
@@ -2086,16 +2610,21 @@ namespace InnoPack
             KeyPreview = true;
 
             Settings = LoadSettings();
+            // 把用户手动指定的编译器路径交给查找逻辑（空串表示自动查找）
+            SetupBuilder.CustomIscc = Settings.IsccPath ?? "";
+            SetupBuilder.CustomWixDll = Settings.WixDllPath ?? "";
+            SetupBuilder.CustomDotnet = Settings.DotnetPath ?? "";
             CurrentLang = Settings.Language;
             ApplyThemeColors();
 
             BuildShell();
+            // 页面名称必须与步骤编号严格一致（page0..page5），代码里都靠 "page"+编号 取页
             Panel p0 = NewPage(0, false); BuildPage0(p0);
             Panel p1 = NewPage(1, false); BuildPage1(p1);
             Panel p2 = NewPage(2, false); BuildPage2(p2);
             Panel p3 = NewPage(3, true); BuildPage3(p3);
-            Panel p5 = NewPage(5, false); BuildPage5(p5);
-            Panel p4 = NewPage(4, true); BuildPageBuild(p4);
+            Panel p4 = NewPage(4, false); BuildPage5(p4);       // 第 5 步：高级选项（Inno 指令）
+            Panel p5 = NewPage(5, true); BuildPageBuild(p5);    // 第 6 步：打包安装程序
 
             FormClosing += OnFormClosing;
             Resize += delegate { LayoutChrome(); };
@@ -2151,161 +2680,205 @@ namespace InnoPack
         // 之后由 LayoutChrome() 按窗口大小手动摆放（不依赖 Dock 顺序，避免内容压住标题/按钮）。
         void BuildShell()
         {
-            // 1) 顶部横幅
-            header = new Panel();
-            header.BackColor = Accent;
-            Controls.Add(header);
+            // 图二式布局：侧栏承载品牌与导航，内容区独立；不使用通栏标题栏。
+            // 1) 侧栏
+            nav = new Panel();
+            nav.BackColor = Color.FromArgb(240, 245, 243);
+            nav.Paint += delegate (object s, PaintEventArgs e)
+            {
+                e.Graphics.Clear(nav.BackColor);
+                if (stepContentTop <= 0) return;
+                // 选中高亮：低圆角浅块 + 左侧竖条（由 nav 自绘，子控件盖不住）
+                int top = MarkerTop(markerCur);
+                Rectangle block = new Rectangle(10, top + 4, Math.Max(0, nav.ClientSize.Width - 20), Math.Max(0, StepRowH - 8));
+                Anim.Fill(e.Graphics, block, 8, navActiveBg);
+                Rectangle bar = new Rectangle(0, top + 13, 3, Math.Max(4, StepRowH - 26));
+                Anim.Fill(e.Graphics, bar, 1, T_Accent);
+            };
+            Controls.Add(nav);
 
             hdrLogo = new PictureBox();
             hdrLogo.SizeMode = PictureBoxSizeMode.Zoom;
             hdrLogo.BackColor = Color.Transparent;
-            hdrLogo.Image = CreateLogoImage(40);
-            hdrLogo.SetBounds(20, 12, 40, 40);
-            header.Controls.Add(hdrLogo);
+            hdrLogo.Image = CreateLogoImage(30);
+            hdrLogo.SetBounds(22, 26, 30, 30);
+            nav.Controls.Add(hdrLogo);
 
             Label logo = new Label();
             logo.Text = About.AppNameEn;
-            logo.ForeColor = Color.White;
-            logo.Font = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold);
             logo.AutoSize = true;
-            logo.Location = new Point(70, 17);
-            header.Controls.Add(logo);
+            logo.BackColor = Color.Transparent;
+            logo.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold);
+            logo.ForeColor = Color.FromArgb(28, 34, 33);
+            logo.Location = new Point(62, 26);
+            nav.Controls.Add(logo);
+            hdrTitle = logo;
 
-            // 右上角：语言切换 + 设置（齿轮）
-            hdrGear = new Button();
-            hdrGear.Text = "\u2699";   // gear
-            hdrGear.FlatStyle = FlatStyle.Flat;
-            hdrGear.FlatAppearance.BorderSize = 0;
-            hdrGear.BackColor = Accent;
-            hdrGear.ForeColor = Color.White;
-            hdrGear.Font = new Font("Segoe UI Symbol", 15F, FontStyle.Regular);
-            hdrGear.Size = new Size(44, 44);
-            hdrGear.Cursor = Cursors.Hand;
-            hdrGear.Click += delegate { ShowSettings(); };
-            header.Controls.Add(hdrGear);
-
-            hdrAbout = new Button();
-            hdrAbout.Text = Loc("关于", "About", "情報");
-            hdrAbout.FlatStyle = FlatStyle.Flat;
-            hdrAbout.FlatAppearance.BorderSize = 0;
-            hdrAbout.BackColor = Accent;
-            hdrAbout.ForeColor = Color.White;
-            hdrAbout.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular);
-            hdrAbout.Size = new Size(64, 30);
-            hdrAbout.Cursor = Cursors.Hand;
-            hdrAbout.Click += delegate { ShowAbout(); };
-            header.Controls.Add(hdrAbout);
-
-            btnLang = new Button();
-            btnLang.Text = "\u4e2d";
-            btnLang.FlatStyle = FlatStyle.Flat;
-            btnLang.FlatAppearance.BorderSize = 0;
-            btnLang.BackColor = Accent;
-            btnLang.ForeColor = Color.White;
-            btnLang.Font = new Font(Font.FontFamily, 10F, FontStyle.Bold);
-            btnLang.Size = new Size(40, 30);
-            btnLang.Cursor = Cursors.Hand;
-            btnLang.Click += delegate { CycleLanguage(); };
-            header.Controls.Add(btnLang);
-
-            // 2) 底部按钮栏
-            footer = new Panel();
-            footer.BackColor = Color.FromArgb(241, 245, 250);
-            footer.Paint += delegate (object s, PaintEventArgs e)
-            {
-                using (Pen p = new Pen(Color.FromArgb(212, 221, 232))) e.Graphics.DrawLine(p, 0, 0, footer.Width, 0);
-            };
-            Controls.Add(footer);
-
-            btnCancel = FlatButton("取消", Color.White, Color.FromArgb(40, 48, 58), delegate { Close(); });
-            btnCancel.Size = new Size(84, 32);
-            btnCancel.FlatAppearance.BorderColor = Color.FromArgb(190, 200, 212);
-            footer.Controls.Add(btnCancel);
-
-            btnPrev = FlatButton("< 上一步", Color.White, Color.FromArgb(40, 48, 58), delegate { Prev(); });
-            btnPrev.Size = new Size(100, 32);
-            btnPrev.FlatAppearance.BorderColor = Color.FromArgb(190, 200, 212);
-            footer.Controls.Add(btnPrev);
-
-            btnNext = FlatButton("下一步 >", Accent, Color.White, delegate { Next(); });
-            btnNext.Size = new Size(112, 32);
-            footer.Controls.Add(btnNext);
-
-            // 3) 左侧步骤导航
-            nav = new Panel();
-            nav.BackColor = Color.FromArgb(241, 245, 250);
-            Controls.Add(nav);
+            Label ver = new Label();
+            ver.Text = "v" + About.Version;
+            ver.AutoSize = true;
+            ver.BackColor = Color.Transparent;
+            ver.Font = new Font("Microsoft YaHei UI", 8F);
+            ver.ForeColor = Color.FromArgb(150, 158, 156);
+            ver.Location = new Point(63, 50);
+            nav.Controls.Add(ver);
+            hdrVer = ver;
 
             stepList = new TableLayoutPanel();
+            stepList.BackColor = Color.Transparent;
             stepList.Location = new Point(0, 0);
             stepList.ColumnCount = 1;
             stepList.RowCount = StepTitles.Length;
             stepList.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             for (int i = 0; i < StepTitles.Length; i++)
             {
-                stepList.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+                stepList.RowStyles.Add(new RowStyle(SizeType.Absolute, StepRowH));
                 Label l = new Label();
                 l.Text = (i + 1) + ".  " + StepTitles[i];
                 l.Dock = DockStyle.Fill;
+                l.BackColor = Color.Transparent;
                 l.TextAlign = ContentAlignment.MiddleLeft;
-                l.ForeColor = Color.FromArgb(135, 145, 156);
+                l.Padding = new Padding(24, 0, 6, 0);
+                l.ForeColor = Color.FromArgb(126, 134, 132);
                 stepList.Controls.Add(l, 0, i);
                 stepLabels.Add(l);
             }
             nav.Controls.Add(stepList);
 
             navTip = new Label();
-            navTip.Text = "小提示\r\n· 第 1 步可把文件/文件夹直接拖进列表\r\n· 打包会自动生成卸载程序\r\n· 第 4 步点“下一步”即开始打包";
-            navTip.ForeColor = Color.FromArgb(145, 155, 165);
-            navTip.Padding = new Padding(20, 0, 8, 8);
+            navTip.Text = Tr("tip") + "\r\n" + Tr("tipbody");
+            navTip.ForeColor = Color.FromArgb(156, 164, 162);
+            navTip.Font = new Font("Microsoft YaHei UI", 8.5F);
+            navTip.BackColor = Color.Transparent;
+            navTip.Padding = new Padding(22, 0, 12, 8);
             nav.Controls.Add(navTip);
 
-            // 4) 右侧内容区：标题在上，页面填满剩余空间
+            // 侧栏底部：关于 / 语言 / 设置
+            hdrAbout = new FlatBtn();
+            hdrAbout.Text = Loc("关于", "About", "情報");
+            hdrAbout.Font = new Font(Font.FontFamily, 9F);
+            hdrAbout.Size = new Size(60, 30);
+            hdrAbout.Radius = 6;
+            hdrAbout.Click += delegate { ShowAbout(); };
+            nav.Controls.Add(hdrAbout);
+
+            hdrGear = new FlatBtn();
+            hdrGear.Size = new Size(38, 30);
+            hdrGear.Radius = 6;
+            hdrGear.SetIcon(AnimIcon.Kind.Gear);
+            hdrGear.Click += delegate { ShowSettings(); };
+            nav.Controls.Add(hdrGear);
+
+            // 左下角版权署名
+            navCredit = new Label();
+            navCredit.Text = "\u00a9zcagz";
+            navCredit.Font = new Font(Font.FontFamily, 8F);
+            navCredit.ForeColor = T_Sub;
+            navCredit.BackColor = Color.Transparent;
+            navCredit.AutoSize = false;
+            nav.Controls.Add(navCredit);
+
+            // 2) 内容区：标题在上，页面填满剩余空间
             content = new Panel();
             content.BackColor = Color.White;
             Controls.Add(content);
 
             lblTitle = new Label();
-            lblTitle.Font = new Font("Microsoft YaHei UI", 12.5F, FontStyle.Bold);
-            lblTitle.ForeColor = Color.FromArgb(38, 46, 56);
+            lblTitle.Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold);
+            lblTitle.ForeColor = Color.FromArgb(24, 29, 28);
             lblTitle.TextAlign = ContentAlignment.MiddleLeft;
+            lblTitle.BackColor = Color.Transparent;
             content.Controls.Add(lblTitle);
 
             content.Resize += delegate
             {
                 if (lblTitle != null) lblTitle.Width = content.ClientSize.Width;
-                if (pageHost != null) pageHost.SetBounds(0, 48, content.ClientSize.Width, Math.Max(0, content.ClientSize.Height - 56));
+                if (pageHost != null) pageHost.SetBounds(0, 64, content.ClientSize.Width, Math.Max(0, content.ClientSize.Height - 64));
             };
-            Resize += delegate { LayoutChrome(); };
             pageHost = new Panel();
             pageHost.BackColor = Color.White;
-            pageHost.Location = new Point(0, 48);
+            pageHost.Location = new Point(0, 64);
             content.Controls.Add(pageHost);
+
+            // 3) 底部按钮栏
+            footer = new Panel();
+            footer.BackColor = Color.White;
+            footer.Paint += delegate (object s, PaintEventArgs e)
+            {
+                e.Graphics.Clear(footer.BackColor);
+                using (Pen p = new Pen(T_Border)) e.Graphics.DrawLine(p, 0, 0, footer.Width, 0);
+            };
+            Controls.Add(footer);
+
+            btnCancel = FlatButton(Tr("cancel"), Color.White, Color.FromArgb(40, 48, 58), delegate { Close(); });
+            btnCancel.Size = new Size(88, 34);
+            btnCancel.Radius = 8;
+            footer.Controls.Add(btnCancel);
+
+            btnPrev = FlatButton(Tr("prev"), Color.White, Color.FromArgb(40, 48, 58), delegate { Prev(); });
+            btnPrev.Size = new Size(108, 34);
+            btnPrev.Radius = 8;
+            footer.Controls.Add(btnPrev);
+
+            btnNext = FlatButton(Tr("next"), Accent, Color.White, delegate { Next(); });
+            btnNext.Size = new Size(120, 34);
+            btnNext.Radius = 8;
+            footer.Controls.Add(btnNext);
+
+            Resize += delegate { LayoutChrome(); };
         }
 
+        const int StepRowH = 44;
+        const int NavTop = 96;
+        Label hdrTitle, hdrVer;
+        Color navActiveBg = Color.White;
         Label navTip;
         Panel pageHost;
 
         /// <summary>按窗口大小摆放横幅/导航/内容/页脚，以及内容区里的标题与当前页</summary>
         void LayoutChrome()
         {
-            if (header == null || footer == null || nav == null || content == null) return;
+            if (footer == null || nav == null || content == null) return;
             int W = ClientSize.Width, H = ClientSize.Height;
-            header.SetBounds(0, 0, W, 64);
-            if (hdrGear != null) hdrGear.SetBounds(W - 56, 10, 44, 44);
-            if (btnLang != null) btnLang.SetBounds(W - 104, 17, 40, 30);
-            if (hdrAbout != null) hdrAbout.SetBounds(W - 176, 17, 64, 30);
-            footer.SetBounds(0, Math.Max(0, H - 56), W, 56);
-            nav.SetBounds(0, 64, 200, Math.Max(0, H - 64 - 56));
-            content.SetBounds(200, 64, Math.Max(0, W - 200), Math.Max(0, footer.Top - 64));
-            stepList.Padding = new Padding(18, 14, 6, 0);
-            stepList.SetBounds(0, 0, nav.ClientSize.Width, 34 * StepTitles.Length + 14);
-            navTip.SetBounds(0, Math.Max(0, nav.ClientSize.Height - 112), nav.ClientSize.Width, 112);
 
-            const int padH = 22, padTop = 10, padBottom = 8;
-            lblTitle.SetBounds(0, padTop, content.ClientSize.Width, 38);
-            int contentTop = padTop + 38;
-            int contentW = Math.Max(0, content.ClientSize.Width - padH * 2);
+            // 面板开着时窗口被拉伸：同步更新遮罩层与面板尺寸，避免模糊背景错位
+            if (slideLayer != null && slideLayer.Visible)
+            {
+                slideLayer.SetBounds(0, 0, Math.Max(1, W), Math.Max(1, H));
+                int spw = Math.Max(320, Math.Min(W - 40, slidePanelWidth));
+                slidePanel.SetBounds(W - (int)Math.Round(spw * slideP), 0, spw, Math.Max(1, H));
+                if (slideTarget >= 1 && (slideTimer == null || !slideTimer.Enabled))
+                {
+                    GrabMainSnapshot();      // 窗口变大后重新抓一张快照
+                    slideLayer.Invalidate(true);
+                }
+            }
+
+            const int NavW = 250, FooterH = 64;
+            int bodyH = Math.Max(0, H - FooterH);
+
+            nav.SetBounds(0, 0, NavW, bodyH);
+            content.SetBounds(NavW, 0, Math.Max(0, W - NavW), bodyH);
+            footer.SetBounds(0, bodyH, W, FooterH);
+
+            // 侧栏底部：关于（左） + 设置齿轮（右），下面一行版权署名
+            int btnY = Math.Max(0, bodyH - 62);
+            if (hdrAbout != null) hdrAbout.SetBounds(22, btnY, 60, 30);
+            if (hdrGear != null) hdrGear.SetBounds(NavW - 22 - 38, btnY, 38, 30);
+            if (navCredit != null) navCredit.SetBounds(22, btnY + 34, NavW - 44, 18);
+
+            stepList.Padding = new Padding(0);
+            stepList.SetBounds(0, NavTop, NavW, StepRowH * StepTitles.Length);
+            stepContentTop = NavTop;
+            navTip.SetBounds(0, NavTop + StepRowH * StepTitles.Length + 18, NavW, Math.Max(0, bodyH - (NavTop + StepRowH * StepTitles.Length + 18) - 60));
+
+            stepList.BringToFront();
+            navTip.BringToFront();
+            nav.Invalidate();
+
+            const int padH = 40, padTop = 34, padBottom = 8;
+            lblTitle.SetBounds(padH, padTop, Math.Max(0, content.ClientSize.Width - padH * 2), 44);
+            int contentTop = padTop + 52;
             if (pageHost != null) pageHost.SetBounds(0, contentTop, content.ClientSize.Width, Math.Max(0, content.ClientSize.Height - contentTop - padBottom));
             for (int i = 0; i < 6; i++)
             {
@@ -2349,17 +2922,32 @@ namespace InnoPack
             if (layoutScale > 1.01f) Scale(new SizeF(layoutScale, layoutScale));
         }
 
-        Button FlatButton(string text, Color back, Color fore, EventHandler onClick)
+        FlatBtn FlatButton(string text, Color back, Color fore, EventHandler onClick)
         {
-            Button b = new Button();
+            FlatBtn b = new FlatBtn();
             b.Text = text;
+            b.Font = Font;
+            b.Size = new Size(96, 32);
             b.BackColor = back;
             b.ForeColor = fore;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
-            b.Cursor = Cursors.Hand;
-            b.UseVisualStyleBackColor = false;
+            b.Radius = 6;
+            b.SetColors(back, Anim.LerpColor(back, Color.Black, 0.10), Anim.LerpColor(back, Color.Black, 0.18), fore);
             b.Click += onClick;
+            return b;
+        }
+
+        /// <summary>次要按钮：白底 + 细边框，悬停时底色平滑变深</summary>
+        FlatBtn NewBtn(string text)
+        {
+            FlatBtn b = new FlatBtn();
+            b.Text = text;
+            b.Font = Font;
+            b.Size = new Size(120, 32);
+            b.Radius = 6;
+            b.BackColor = T_InputBg;
+            b.ForeColor = T_Text;
+            b.SetColors(T_InputBg, Blend(T_InputBg, T_Text, 0.06), Blend(T_InputBg, T_Text, 0.12), T_Text);
+            b.SetBorderColor(T_Border);
             return b;
         }
 
@@ -2399,10 +2987,11 @@ namespace InnoPack
             for (int i = 0; i < stepLabels.Count; i++)
             {
                 Label l = stepLabels[i];
-                if (i == s) { l.ForeColor = Accent; l.Font = new Font(Font.FontFamily, 9.5F, FontStyle.Bold); }
-                else if (i < s) { l.ForeColor = Color.FromArgb(60, 140, 90); l.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular); }
-                else { l.ForeColor = Color.FromArgb(140, 150, 160); l.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular); }
+                if (i == s) { l.ForeColor = T_Accent; l.Font = new Font(Font.FontFamily, 9.5F, FontStyle.Bold); }
+                else if (i < s) { l.ForeColor = Color.FromArgb(62, 142, 96); l.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular); }
+                else { l.ForeColor = Color.FromArgb(138, 145, 155); l.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular); }
             }
+            MoveStepMarker(s);
             if (s == 5 && !autoStarted)
             {
                 autoStarted = true;
@@ -2421,6 +3010,438 @@ namespace InnoPack
         }
 
         void Prev() { if (step > 0 && !building) ShowStep(step - 1); }
+
+        /// <summary>调试接口：强制切到指定步骤（跳过校验）</summary>
+        internal void GoStepPublic(int i)
+        {
+            building = false;
+            // 先退回第 0 步，让 state 归零；再直接设置目标步骤，完全绕过 ValidateStep
+            step = 0;
+            if (i == 5) { try { PrepareOutputStep(); CheckEnvOnBuildPage(); } catch { } }
+            step = i;
+            for (int k = 0; k < 6; k++)
+            {
+                Control pg = pageHost.Controls["page" + k];
+                if (pg != null) pg.Visible = (k == i);
+            }
+            lblTitle.Text = StepTitle(i);
+            MoveStepMarker(i);
+            btnPrev.Enabled = i > 0;
+            btnNext.Text = i == 5 ? Tr("buildagain") : Tr("next");
+            btnNext.Visible = true;
+            btnCancel.Enabled = true;
+            for (int k = 0; k < stepLabels.Count; k++)
+            {
+                Label l = stepLabels[k];
+                if (k == i) { l.ForeColor = T_Accent; l.Font = new Font(Font.FontFamily, 9.5F, FontStyle.Bold); }
+                else if (k < i) { l.ForeColor = Color.FromArgb(62, 142, 96); l.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular); }
+                else { l.ForeColor = Color.FromArgb(138, 145, 155); l.Font = new Font(Font.FontFamily, 9F, FontStyle.Regular); }
+            }
+            LayoutChrome();
+            LayoutFooter();
+        }
+
+        /// <summary>调试接口：重新套用主题</summary>
+        internal void ApplyThemePublic() { ApplyTheme(); }
+
+        /// <summary>调试接口：切换明暗主题</summary>
+        internal void SetThemePublic(string t) { Settings.Theme = t; ApplyTheme(); }
+
+        internal void OpenSettingsPublic() { ShowSettings(); }
+
+        /// <summary>调试用：只把滑入面板本身画出来，绕过主窗体合成</summary>
+        internal void RenderPanelOnly(Bitmap b)
+        {
+            if (slidePanel == null || slidePanel.Width <= 0) return;
+            using (Graphics g = Graphics.FromImage(b)) g.Clear(slidePanel.BackColor);
+            using (Bitmap pb = new Bitmap(slidePanel.Width, slidePanel.Height))
+            {
+                slidePanel.DrawToBitmap(pb, new Rectangle(0, 0, slidePanel.Width, slidePanel.Height));
+                using (Graphics g = Graphics.FromImage(b)) g.DrawImage(pb, 0, 0);
+            }
+        }
+
+        internal Size PanelSize() { return slidePanel == null ? Size.Empty : slidePanel.Size; }
+
+        /// <summary>调试用：把滑入进度强行设到某个值，用于检查中途帧（模糊/位移）</summary>
+        internal void ForceSlideProgress(double p)
+        {
+            if (slidePanel == null || slideLayer == null) return;
+            slideP = p;
+            slideTarget = 1;
+            int W = ClientSize.Width, H = ClientSize.Height;
+            int pw = Math.Max(320, Math.Min(W - 40, slidePanelWidth));
+            slidePanel.SetBounds(W - (int)Math.Round(pw * p), 0, pw, H);
+            slideLayer.Invalidate(true);
+        }
+
+        /// <summary>调试用：按真实叠放顺序把窗体画进位图（DrawToBitmap 会漏掉动态添加的层）</summary>
+        internal void RenderFormPublic(Bitmap b)
+        {
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.Clear(BackColor);
+                for (int i = Controls.Count - 1; i >= 0; i--)
+                {
+                    Control c = Controls[i];
+                    if (!c.Visible || c.Width <= 0 || c.Height <= 0) continue;
+                    g.TranslateTransform(c.Left, c.Top);
+                    RenderControl(g, c);
+                    g.ResetTransform();
+                }
+            }
+        }
+
+        void RenderControl(Graphics g, Control c)
+        {
+            if (c == slideLayer)
+            {
+                // 滑入层是自绘的，DirectDrawToBitmap 抓不到，这里手动走一遍它的真实绘制
+                using (Bitmap b2 = new Bitmap(Math.Max(1, c.Width), Math.Max(1, c.Height)))
+                {
+                    using (Graphics g2 = Graphics.FromImage(b2))
+                    {
+                        using (PaintEventArgs pe = new PaintEventArgs(g2, new Rectangle(0, 0, c.Width, c.Height)))
+                            SlideLayerPaint(c, pe);
+                        // 再把面板内容叠上去
+                        if (slidePanel != null && slidePanel.Visible)
+                        {
+                            g2.TranslateTransform(slidePanel.Left, slidePanel.Top);
+                            using (Bitmap pb = new Bitmap(Math.Max(1, slidePanel.Width), Math.Max(1, slidePanel.Height)))
+                            {
+                                slidePanel.DrawToBitmap(pb, new Rectangle(0, 0, slidePanel.Width, slidePanel.Height));
+                                g2.DrawImage(pb, 0, 0);
+                            }
+                            g2.ResetTransform();
+                        }
+                    }
+                    g.DrawImage(b2, 0, 0);
+                }
+                return;
+            }
+            try
+            {
+                using (Bitmap bmp = new Bitmap(Math.Max(1, c.Width), Math.Max(1, c.Height)))
+                {
+                    c.DrawToBitmap(bmp, new Rectangle(0, 0, c.Width, c.Height));
+                    g.DrawImage(bmp, 0, 0);
+                }
+            }
+            catch { }
+        }
+        internal void OpenAboutPublic() { ShowAbout(); }
+        internal void ClosePanelPublic() { CloseSlidePanel(); }
+        /// <summary>调试用：滑入动画是否已完全结束</summary>
+        internal bool SlideDonePublic { get { return slideOpen && slideP >= 0.999 && (slideTimer == null || !slideTimer.Enabled); } }
+        /// <summary>调试用：滑入/滑出动画是否正在进行</summary>
+        internal bool SlideBusyPublic { get { return SlideBusy; } }
+        // ==================================================================== 窗内滑入面板（设置 / 关于）
+        //
+        // 效果分三层同时推进：
+        //   1) 主界面被「挤压」：整块内容缩小一点并略微向左前移动（窗口本身尺寸不变）
+        //   2) 主界面随进度做运动模糊，模糊强度跟着滑动速度走 —— 滑动快时糊，停住时锐利
+        //   3) 右侧面板用单调缓动滑入，全程不回弹
+        //
+        // 实现要点：主界面整体画进一张离屏位图，每帧按进度把它模糊后贴回，
+        // 子控件在动画期间隐藏（只画快照），动画结束再恢复，避免每帧重排几百个控件。
+
+        Panel slideLayer;          // 承载遮罩 + 面板，盖在最上层
+        Panel slidePanel;          // 实际滑入的面板内容
+        bool slideOpen;
+        double slideP;             // 0 = 完全关闭，1 = 完全打开
+        double slideTarget;        // 本次动画终点（0 或 1）
+        double slideFrom;          // 本次动画起点（中途打断时取当时的 slideP）
+        int slideAt;
+        const int SlideMs = 420;
+        System.Windows.Forms.Timer slideTimer;
+        Bitmap mainSnapshot;       // 主界面快照（动画开始时抓一次）
+        bool slideBlurEnabled = true;
+
+        /// <summary>面板是否处于打开/动画中</summary>
+        bool SlideBusy { get { return slideOpen || (slideTimer != null && slideTimer.Enabled); } }
+
+        void EnsureSlideLayer()
+        {
+            if (slideLayer != null) return;
+            // 必须用开双缓冲的自绘面板：普通 Panel 每帧先刷底色再画内容，会闪
+            slideLayer = new DoubleBufferedPanel();
+            slideLayer.BackColor = T_Overlay;
+            slideLayer.Visible = false;
+            slideLayer.Paint += SlideLayerPaint;
+            Controls.Add(slideLayer);
+
+            slidePanel = new DoubleBufferedPanel();
+            slidePanel.BackColor = T_Bg;
+            slidePanel.Paint += SlidePanelPaint;
+            slideLayer.Controls.Add(slidePanel);
+
+            if (slideTimer == null)
+            {
+                slideTimer = new System.Windows.Forms.Timer();
+                slideTimer.Interval = 15;
+                slideTimer.Tick += delegate { SlideTick(); };
+            }
+        }
+
+        /// <summary>从右侧滑入一个面板</summary>
+        void OpenSlidePanel(Panel page, int width)
+        {
+            EnsureSlideLayer();
+            foreach (Control c in slidePanel.Controls) c.Dispose();
+            slidePanel.Controls.Clear();
+            page.Dock = DockStyle.Fill;
+            slidePanel.Controls.Add(page);
+
+            // 滑入层必须铺满整个客户区，否则面板没有可用空间
+            slideLayer.SetBounds(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
+            int pw0 = Math.Max(320, Math.Min(ClientSize.Width - 40, width));
+            slidePanel.SetBounds(ClientSize.Width, 0, pw0, Math.Max(1, ClientSize.Height));
+
+            slideLayer.Visible = true;
+            slideLayer.BringToFront();
+            slideOpen = true;
+            slideP = 0;
+            slideFrom = 0;
+            slideTarget = 1;
+            slideAt = Environment.TickCount;
+
+            GrabMainSnapshot();
+            SetMainVisible(false);          // 动画期间只显示快照
+            slideLayer.Visible = true;
+
+            if (!slideTimer.Enabled) slideTimer.Start();
+            SlideTick();
+        }
+
+        void CloseSlidePanel()
+        {
+            if (!slideOpen) return;
+            if (slideTarget <= 0) return;      // 已经在关了，别重复触发
+            slideFrom = slideP;                // 从当前位置往回走
+            slideTarget = 0;
+            slideAt = Environment.TickCount;
+            if (!slideTimer.Enabled) slideTimer.Start();
+        }
+
+        /// <summary>
+        /// 统一的进度推进：slideP 永远在 [0,1] 之间，slideTarget 决定往哪边走。
+        /// 打开时 0→1，关闭时 1→0，两者共用同一个时间轴，所以不会出现「关的时候又开一次」。
+        /// </summary>
+        void SlideTick()
+        {
+            if (slideLayer == null) return;
+
+            double left = (slideAt + SlideMs) - Environment.TickCount;
+            bool done = left <= 0;
+            double t = done ? 1 : 1 - left / (double)SlideMs;
+            double e = SlideOutCurve(t);
+
+            // 从动画起点插值到目标值：slideFrom → slideTarget
+            slideP = done ? slideTarget : slideFrom + (slideTarget - slideFrom) * e;
+
+            // 面板位置：slideP=0 完全移出右侧，slideP=1 完全就位
+            int W = ClientSize.Width, H = ClientSize.Height;
+            int pw = Math.Max(320, Math.Min(W - 40, slidePanelWidth));
+            int px = W - (int)Math.Round(pw * slideP);
+            if (slidePanel.Bounds != new Rectangle(px, 0, pw, H)) slidePanel.SetBounds(px, 0, pw, H);
+
+            slideLayer.Invalidate(true);
+
+            if (!done) return;
+
+            slideTimer.Stop();
+            if (slideTarget <= 0)
+            {
+                // 关闭完成：彻底复位
+                slideOpen = false;
+                slideP = 0;
+                slideLayer.Visible = false;
+                foreach (Control c in slidePanel.Controls) c.Dispose();
+                slidePanel.Controls.Clear();
+                if (mainSnapshot != null) { mainSnapshot.Dispose(); mainSnapshot = null; }
+                SetMainVisible(true);
+            }
+            else
+            {
+                // 打开完成：面板就位，主界面恢复可交互（但快照仍然保留用于模糊背景）
+                slideP = 1;
+                SetMainVisible(true);
+            }
+        }
+
+        /// <summary>滑入曲线：起步略缓、中段快、尾部极慢收住；全程单调递增，绝不越过 1</summary>
+        static double SlideOutCurve(double t)
+        {
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            return 1 - Math.Pow(1 - t, 3.2);
+        }
+
+        int slidePanelWidth = 520;
+
+        /// <summary>抓一张主界面快照（不含滑入层）</summary>
+        void GrabMainSnapshot()
+        {
+            int W = Math.Max(1, ClientSize.Width), H = Math.Max(1, ClientSize.Height);
+            if (mainSnapshot != null && mainSnapshot.Width == W && mainSnapshot.Height == H) return;
+
+            // 面板打开期间主控件是被隐藏的，抓图前临时恢复，抓完再隐藏
+            List<Control> hidden = new List<Control>();
+            foreach (Control c in Controls)
+            {
+                if (c == slideLayer) continue;
+                if (!c.Visible && c.Width > 0 && c.Height > 0) { hidden.Add(c); }
+            }
+            foreach (Control c in hidden) c.Visible = true;
+
+            Bitmap bmp = new Bitmap(W, H);
+            try
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(BackColor);
+                    foreach (Control c in Controls)
+                    {
+                        if (c == slideLayer) continue;
+                        if (!c.Visible || c.Width <= 0 || c.Height <= 0) continue;
+                        Bitmap part = null;
+                        try
+                        {
+                            part = new Bitmap(c.Width, c.Height);
+                            c.DrawToBitmap(part, new Rectangle(0, 0, c.Width, c.Height));
+                            g.DrawImage(part, c.Bounds);
+                        }
+                        catch { }
+                        finally { if (part != null) part.Dispose(); }
+                    }
+                }
+            }
+            finally
+            {
+                foreach (Control c in hidden) c.Visible = false;
+            }
+
+            if (mainSnapshot != null) mainSnapshot.Dispose();
+            mainSnapshot = bmp;
+        }
+
+        void SetMainVisible(bool vis)
+        {
+            foreach (Control c in Controls)
+            {
+                if (c == slideLayer) continue;
+                if (vis) c.Visible = true;
+                else c.Visible = false;
+            }
+        }
+
+        /// <summary>滑入层：画主界面快照（按进度缩放 + 模糊）+ 遮罩 + 面板阴影</summary>
+        void SlideLayerPaint(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            int W = slideLayer.ClientSize.Width, H = slideLayer.ClientSize.Height;
+            if (W <= 0 || H <= 0) return;
+            // 用窗体底色打底（不能用遮罩色，否则缩放后四周会露出黑边）
+            using (SolidBrush bg = new SolidBrush(BackColor)) g.FillRectangle(bg, 0, 0, W, H);
+
+            // 1) 主界面：随进度整体缩小一点点并往左上退，营造被挤开的感觉
+            if (mainSnapshot != null)
+            {
+                double p = Anim.EaseOutCubic(slideP);
+                double sc = 1 - 0.030 * p;                 // 最多缩到 97%，轻微后移即可
+                int dw = (int)Math.Round(mainSnapshot.Width * sc);
+                int dh = (int)Math.Round(mainSnapshot.Height * sc);
+                int dx = (int)Math.Round((W - dw) * 0.5 - 18 * p);   // 略向左让位
+                int dy = (int)Math.Round((H - dh) * 0.5);
+
+                // 背景模糊：随面板打开程度单调增强，完全打开时达到最大值并保持。
+                // 用 sqrt 让前段涨得快、后段平滑收在高值，观感上更像景深而不是匀速加深。
+                double blur = slideBlurEnabled ? 0.85 * Math.Sqrt(Math.Max(0, slideP)) : 0;
+
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                Anim.DrawBlurred(g, mainSnapshot, new Rectangle(dx, dy, dw, dh), blur);
+            }
+
+            // 2) 遮罩：越打开越深
+            int alpha = (int)Math.Round(110 * Anim.EaseOutCubic(slideP));
+            if (IsOled) alpha = (int)Math.Round(alpha * 0.75);
+            if (alpha > 0)
+            {
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(alpha, slideLayer.BackColor))) g.FillRectangle(b, 0, 0, W, H);
+            }
+
+            // 3) 面板左侧一道柔和阴影，让它看起来浮在内容之上
+            if (slidePanel != null && slidePanel.Left > 0)
+            {
+                int shW = 18;
+                Rectangle sr = new Rectangle(slidePanel.Left - shW, 0, shW, H);
+                using (LinearGradientBrush lg = new LinearGradientBrush(sr, Color.FromArgb(0, 0, 0, 0), Color.FromArgb(70, 0, 0, 0), LinearGradientMode.Horizontal))
+                    g.FillRectangle(lg, sr);
+            }
+        }
+
+        void SlidePanelPaint(object sender, PaintEventArgs e)
+        {
+            e.Graphics.Clear(slidePanel.BackColor);
+            // 左侧一条 1px 分隔线
+            using (Pen p = new Pen(T_Border)) e.Graphics.DrawLine(p, 0, 0, 0, slidePanel.Height);
+        }
+
+        // ---------------------------------------------------- 步骤高亮块动画
+        // 高亮块由 nav 自己绘制，子控件不可能遮住它；
+        // 位置在「旧行 → 新行」之间做单调插值：先快后慢、到点即停，绝不越过后退回。
+        int markerFrom = -1, markerTo = 0, markerAt;
+        const int MarkerMs = 260;
+        System.Windows.Forms.Timer markerTimer;
+        double markerCur = 0;
+        int stepContentTop = 0;      // 步骤列表在 nav 里的起始 y
+
+        int MarkerTop(double row)
+        {
+            return stepContentTop + (int)Math.Round(row * StepRowH);
+        }
+
+        /// <summary>按当前步骤移动高亮块（带竖直滑动过渡）</summary>
+        void MoveStepMarker(int index)
+        {
+            if (nav == null || stepList == null) return;
+
+            if (markerFrom < 0)
+            {
+                // 首次出现：直接到位，不做滑动
+                markerFrom = markerTo = index;
+                markerCur = index;
+                nav.Invalidate();
+                return;
+            }
+            if (index == markerTo && (markerTimer == null || !markerTimer.Enabled)) return;
+
+            markerFrom = (int)Math.Round(markerCur);   // 从当前显示行接着走，中途换方向也不跳
+            markerTo = index;
+            markerAt = Environment.TickCount;
+
+            if (markerTimer == null)
+            {
+                markerTimer = new System.Windows.Forms.Timer();
+                markerTimer.Interval = 16;
+                markerTimer.Tick += delegate { StepMarkerTick(); };
+            }
+            if (!markerTimer.Enabled) markerTimer.Start();
+            StepMarkerTick();
+        }
+
+        void StepMarkerTick()
+        {
+            if (nav == null) return;
+            double t = Math.Min(1.0, (Environment.TickCount - markerAt) / (double)MarkerMs);
+            markerCur = markerFrom + (markerTo - markerFrom) * Anim.EaseOutCubic(t);
+            if (t >= 1)
+            {
+                markerCur = markerTo;
+                if (markerTimer != null) markerTimer.Stop();
+            }
+            nav.Invalidate();
+        }
 
         Label Label(Control parent, string text, int x, int y, int w, int h)
         {
@@ -2463,14 +3484,6 @@ namespace InnoPack
             return t.Text.Trim();
         }
 
-        void CycleLanguage()
-        {
-            Settings.Language = Settings.Language == "zh" ? "en" : (Settings.Language == "en" ? "ja" : "zh");
-            btnLang.Text = Settings.Language == "zh" ? "\u4e2d" : (Settings.Language == "en" ? "EN" : "\u65e5");
-            SaveSettings();
-            ApplyUiLanguage();
-            ShowStep(step);
-        }
 
         // ---------------------------------------------------- 第 6 步：高级选项（Inno Setup 指令）
         readonly List<Label> page5Labels = new List<Label>();
@@ -2514,8 +3527,10 @@ namespace InnoPack
 
             TableLayoutPanel grid = new TableLayoutPanel();
             grid.ColumnCount = 2;
+            grid.RowCount = 1;
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             p.Controls.Add(grid);
 
             Panel col1 = new Panel(); col1.BackColor = Color.Transparent;
@@ -2579,17 +3594,28 @@ namespace InnoPack
             return c;
         }
 
-        void LayoutPage5(int W, int H)
+        void LayoutPage5(int W, int H, Panel host)
         {
-            if (W <= 0) return;
+            if (W <= 0 || host == null) return;
             Label hint = page5Labels.Count > 0 ? page5Labels[0] : null;
             if (hint != null) { FitHeight(hint, W); hint.SetBounds(0, 0, W, hint.Height); }
             TableLayoutPanel grid = null;
-            foreach (Control c in pageHost.Controls["page5"].Controls) if (c is TableLayoutPanel) grid = (TableLayoutPanel)c;
+            foreach (Control c in host.Controls) if (c is TableLayoutPanel) grid = (TableLayoutPanel)c;
             if (grid == null) return;
             int top = (hint == null ? 0 : hint.Height + 10);
-            grid.SetBounds(0, top, W, Math.Max(100, H - top));
+            int gh = Math.Max(100, H - top);
+            grid.SetBounds(0, top, W, gh);
+            // 手动把两列撑开：TableLayoutPanel 在 SetBounds 后不一定立即重排
+            for (int i = 0; i < grid.Controls.Count && i < 2; i++)
+            {
+                Control col = grid.Controls[i];
+                int cw = Math.Max(120, (W - 6) / 2);
+                col.SetBounds(i * (cw + 6), 0, cw, Math.Max(80, gh));
+            }
+            grid.PerformLayout();
         }
+
+        void LayoutPage5(int W, int H) { LayoutPage5(W, H, pageHost.Controls["page4"] as Panel); }
 
         // ---------------------------------------------------- 导入按钮/设置按钮所需的公共方法
         string StepTitle(int i)
@@ -2602,12 +3628,15 @@ namespace InnoPack
         public class AppSettings
         {
             public string Language = "zh";     // zh / en / ja
-            public string Theme = "light";     // light / dark
+            public string Theme = "white";     // white / dark / gray / oled / blue
             public string OutputDir = "";
             public string Team = "";
             public string Email = "";
             public string Website = "";
             public bool SetupLangZh = true, SetupLangEn = true, SetupLangJa = true;
+            public string IsccPath = "";       // 手动指定的 ISCC.exe
+            public string WixDllPath = "";     // 手动指定的 wix.dll
+            public string DotnetPath = "";     // 手动指定的 dotnet.exe
         }
 
         static string SettingsPath()
@@ -2620,6 +3649,9 @@ namespace InnoPack
             }
             catch { return null; }
         }
+
+        /// <summary>供 Program 等外部调用</summary>
+        internal static AppSettings LoadSettingsPublic() { return LoadSettings(); }
 
         static AppSettings LoadSettings()
         {
@@ -2642,6 +3674,9 @@ namespace InnoPack
                 if (m.TryGetValue("Team", out v)) s.Team = v;
                 if (m.TryGetValue("Email", out v)) s.Email = v;
                 if (m.TryGetValue("Website", out v)) s.Website = v;
+                if (m.TryGetValue("IsccPath", out v)) s.IsccPath = v;
+                if (m.TryGetValue("WixDllPath", out v)) s.WixDllPath = v;
+                if (m.TryGetValue("DotnetPath", out v)) s.DotnetPath = v;
             }
             catch { }
             return s;
@@ -2660,6 +3695,9 @@ namespace InnoPack
                 sb.AppendLine("Team=" + Settings.Team);
                 sb.AppendLine("Email=" + Settings.Email);
                 sb.AppendLine("Website=" + Settings.Website);
+                sb.AppendLine("IsccPath=" + Settings.IsccPath);
+                sb.AppendLine("WixDllPath=" + Settings.WixDllPath);
+                sb.AppendLine("DotnetPath=" + Settings.DotnetPath);
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(true));
             }
             catch { }
@@ -2673,65 +3711,174 @@ namespace InnoPack
         Color T_InputBg = Color.White, T_ListBg = Color.White, T_LogBg = Color.FromArgb(32, 36, 42);
         Color T_LogFg = Color.FromArgb(214, 224, 234), T_Accent = Color.FromArgb(0, 99, 177);
         Color T_AccentHover = Color.FromArgb(0, 82, 150);
+        Color T_Sidebar = Color.FromArgb(238, 240, 242), T_Card = Color.FromArgb(246, 247, 248);
+        Color T_Tile = Color.White;          // 面板里磁贴/卡片的底色
+        Color T_TileHover = Color.FromArgb(240, 240, 240);
+        Color T_Overlay = Color.FromArgb(0, 0, 0);   // 滑入面板背后那层遮罩
 
-        bool IsDark { get { return Settings != null && Settings.Theme == "dark"; } }
+        /// <summary>当前主题标识：white / dark / gray / oled / blue</summary>
+        string ThemeId { get { return Settings == null || string.IsNullOrEmpty(Settings.Theme) ? "white" : Settings.Theme; } }
+
+        /// <summary>深色系主题（需要浅色文字）</summary>
+        bool IsDark { get { return ThemeId == "dark" || ThemeId == "gray" || ThemeId == "oled"; } }
+
+        /// <summary>OLED 极致黑：除文字/按钮/浮层外全部纯黑</summary>
+        bool IsOled { get { return ThemeId == "oled"; } }
 
         void ApplyThemeColors()
         {
-            if (IsDark)
+            switch (ThemeId)
             {
-                T_Bg = Color.FromArgb(30, 34, 40);
-                T_Text = Color.FromArgb(232, 238, 245);
-                T_Sub = Color.FromArgb(176, 190, 204);
-                T_Panel = Color.FromArgb(40, 45, 53);
-                T_Border = Color.FromArgb(58, 65, 75);
-                T_InputBg = Color.FromArgb(46, 52, 61);
-                T_ListBg = Color.FromArgb(46, 52, 61);
-                T_LogBg = Color.FromArgb(20, 23, 27);
-                T_LogFg = Color.FromArgb(200, 212, 224);
-                T_Accent = Color.FromArgb(54, 132, 214);
-                T_AccentHover = Color.FromArgb(38, 110, 190);
-            }
-            else
-            {
-                T_Bg = Color.White;
-                T_Text = Color.FromArgb(38, 46, 56);
-                T_Sub = Color.FromArgb(70, 80, 92);
-                T_Panel = Color.FromArgb(241, 245, 250);
-                T_Border = Color.FromArgb(212, 221, 232);
-                T_InputBg = Color.White;
-                T_ListBg = Color.White;
-                T_LogBg = Color.FromArgb(32, 36, 42);
-                T_LogFg = Color.FromArgb(214, 224, 234);
-                T_Accent = Color.FromArgb(0, 99, 177);
-                T_AccentHover = Color.FromArgb(0, 82, 150);
+                case "dark":
+                    T_Bg = Color.FromArgb(32, 35, 40);
+                    T_Sidebar = Color.FromArgb(26, 29, 33);
+                    T_Panel = Color.FromArgb(42, 46, 52);
+                    T_Card = Color.FromArgb(42, 46, 52);
+                    T_Border = Color.FromArgb(58, 63, 70);
+                    T_Text = Color.FromArgb(232, 236, 242);
+                    T_Sub = Color.FromArgb(148, 156, 166);
+                    T_InputBg = Color.FromArgb(44, 48, 55);
+                    T_ListBg = Color.FromArgb(40, 44, 50);
+                    T_LogBg = Color.FromArgb(22, 24, 28);
+                    T_LogFg = Color.FromArgb(198, 208, 220);
+                    T_Accent = Color.FromArgb(88, 150, 226);
+                    T_AccentHover = Color.FromArgb(66, 126, 202);
+                    T_Tile = Color.FromArgb(44, 48, 55);
+                    T_TileHover = Color.FromArgb(55, 60, 68);
+                    T_Overlay = Color.FromArgb(0, 0, 0);
+                    break;
+
+                case "gray":
+                    // 中性灰：没有色相，全部走灰度阶
+                    T_Bg = Color.FromArgb(70, 72, 76);
+                    T_Sidebar = Color.FromArgb(58, 60, 64);
+                    T_Panel = Color.FromArgb(82, 84, 88);
+                    T_Card = Color.FromArgb(82, 84, 88);
+                    T_Border = Color.FromArgb(100, 102, 107);
+                    T_Text = Color.FromArgb(240, 241, 243);
+                    T_Sub = Color.FromArgb(178, 181, 186);
+                    T_InputBg = Color.FromArgb(88, 90, 95);
+                    T_ListBg = Color.FromArgb(84, 86, 90);
+                    T_LogBg = Color.FromArgb(52, 54, 57);
+                    T_LogFg = Color.FromArgb(226, 228, 231);
+                    T_Accent = Color.FromArgb(196, 199, 204);
+                    T_AccentHover = Color.FromArgb(220, 223, 227);
+                    T_Tile = Color.FromArgb(88, 90, 95);
+                    T_TileHover = Color.FromArgb(102, 105, 110);
+                    T_Overlay = Color.FromArgb(0, 0, 0);
+                    break;
+
+                case "oled":
+                    // 极致黑：背景/侧栏/输入区全 #000，只有文字、按钮和浮层有颜色
+                    T_Bg = Color.Black;
+                    T_Sidebar = Color.Black;
+                    T_Panel = Color.Black;
+                    T_Card = Color.Black;
+                    T_Border = Color.FromArgb(38, 38, 38);
+                    T_Text = Color.FromArgb(245, 245, 245);
+                    T_Sub = Color.FromArgb(140, 140, 140);
+                    T_InputBg = Color.Black;
+                    T_ListBg = Color.Black;
+                    T_LogBg = Color.Black;
+                    T_LogFg = Color.FromArgb(210, 210, 210);
+                    T_Accent = Color.FromArgb(88, 150, 226);
+                    T_AccentHover = Color.FromArgb(110, 170, 240);
+                    T_Tile = Color.FromArgb(18, 18, 18);
+                    T_TileHover = Color.FromArgb(30, 30, 30);
+                    T_Overlay = Color.FromArgb(0, 0, 0);
+                    break;
+
+                case "blue":
+                    // 淡蓝色：低饱和的冷调
+                    T_Bg = Color.FromArgb(232, 240, 250);
+                    T_Sidebar = Color.FromArgb(220, 232, 246);
+                    T_Panel = Color.FromArgb(223, 234, 247);
+                    T_Card = Color.FromArgb(240, 246, 253);
+                    T_Border = Color.FromArgb(196, 213, 232);
+                    T_Text = Color.FromArgb(28, 44, 68);
+                    T_Sub = Color.FromArgb(92, 112, 140);
+                    T_InputBg = Color.FromArgb(248, 251, 255);
+                    T_ListBg = Color.FromArgb(248, 251, 255);
+                    T_LogBg = Color.FromArgb(24, 38, 58);
+                    T_LogFg = Color.FromArgb(200, 216, 236);
+                    T_Accent = Color.FromArgb(46, 110, 190);
+                    T_AccentHover = Color.FromArgb(34, 92, 166);
+                    T_Tile = Color.FromArgb(248, 251, 255);
+                    T_TileHover = Color.FromArgb(232, 241, 252);
+                    T_Overlay = Color.FromArgb(20, 40, 70);
+                    break;
+
+                default:   // white
+                    T_Bg = Color.White;
+                    T_Sidebar = Color.FromArgb(246, 247, 249);
+                    T_Panel = Color.FromArgb(244, 245, 247);
+                    T_Card = Color.FromArgb(249, 250, 251);
+                    T_Border = Color.FromArgb(226, 228, 232);
+                    T_Text = Color.FromArgb(32, 36, 42);
+                    T_Sub = Color.FromArgb(120, 127, 138);
+                    T_InputBg = Color.White;
+                    T_ListBg = Color.White;
+                    T_LogBg = Color.FromArgb(30, 34, 40);
+                    T_LogFg = Color.FromArgb(212, 220, 230);
+                    T_Accent = Color.FromArgb(54, 116, 200);
+                    T_AccentHover = Color.FromArgb(40, 94, 172);
+                    T_Tile = Color.White;
+                    T_TileHover = Color.FromArgb(241, 245, 250);
+                    T_Overlay = Color.FromArgb(18, 24, 34);
+                    break;
             }
         }
+
+        /// <summary>按比例把 c2 混进 c1（0=全 c1，1=全 c2）</summary>
+        static Color Blend(Color c1, Color c2, double f)
+        {
+            int r = (int)Math.Round(c1.R + (c2.R - c1.R) * f);
+            int g = (int)Math.Round(c1.G + (c2.G - c1.G) * f);
+            int b = (int)Math.Round(c1.B + (c2.B - c1.B) * f);
+            return Color.FromArgb(Math.Max(0, Math.Min(255, r)), Math.Max(0, Math.Min(255, g)), Math.Max(0, Math.Min(255, b)));
+        }
+
+        static Color Alpha(Color c, int a) { return Color.FromArgb(a, c.R, c.G, c.B); }
 
         void ApplyTheme()
         {
             ApplyThemeColors();
             BackColor = T_Bg;
-            header.BackColor = T_Accent;
-            footer.BackColor = T_Panel;
-            nav.BackColor = T_Panel;
+            navActiveBg = IsDark ? Blend(T_Sidebar, Color.White, 0.10) : Color.White;
+
+            footer.BackColor = T_Bg;
+            nav.BackColor = T_Sidebar;
             content.BackColor = T_Bg;
             pageHost.BackColor = T_Bg;
             lblTitle.ForeColor = T_Text;
             navTip.ForeColor = T_Sub;
-            btnCancel.BackColor = T_InputBg;
-            btnCancel.ForeColor = T_Text;
-            btnCancel.FlatAppearance.BorderColor = T_Border;
-            btnPrev.BackColor = T_InputBg;
-            btnPrev.ForeColor = T_Text;
-            btnPrev.FlatAppearance.BorderColor = T_Border;
-            btnNext.BackColor = T_Accent;
+
+            if (hdrTitle != null) hdrTitle.ForeColor = T_Text;
+            if (hdrVer != null) hdrVer.ForeColor = T_Sub;
+
+            // 顶部图标按钮：平时完全透明，悬停时浮现一层淡灰
+            Color hdrHover = Blend(T_Bg, T_Text, 0.10);
+            Color hdrPress = Blend(T_Bg, T_Text, 0.18);
+            if (hdrGear != null) { hdrGear.SetColors(Color.Transparent, hdrHover, hdrPress, T_Text); hdrGear.SetTextColor(T_Text); }
+            if (hdrAbout != null) { hdrAbout.SetColors(Color.Transparent, hdrHover, hdrPress, T_Text); hdrAbout.SetTextColor(T_Text); }
+            if (navCredit != null) navCredit.ForeColor = T_Sub;
+
+            Color fieldHover = Blend(T_InputBg, T_Text, 0.06);
+            Color fieldPress = Blend(T_InputBg, T_Text, 0.12);
+            if (btnCancel != null) { btnCancel.SetColors(T_InputBg, fieldHover, fieldPress, T_Text); btnCancel.SetBorderColor(T_Border); btnCancel.BackColor = T_InputBg; btnCancel.ForeColor = T_Text; }
+            if (btnPrev != null) { btnPrev.SetColors(T_InputBg, fieldHover, fieldPress, T_Text); btnPrev.SetBorderColor(T_Border); btnPrev.BackColor = T_InputBg; btnPrev.ForeColor = T_Text; }
+            if (btnNext != null)
+            {
+                btnNext.SetColors(T_Accent, Anim.LerpColor(T_Accent, Color.Black, 0.12), Anim.LerpColor(T_Accent, Color.Black, 0.22), Color.White);
+                btnNext.BackColor = T_Accent;
+            }
+
             for (int i = 0; i < 6; i++)
             {
                 Panel pg = pageHost.Controls["page" + i] as Panel;
                 if (pg != null) { pg.BackColor = T_Bg; ThemeControls(pg); }
             }
-            footer.Invalidate(); nav.Invalidate();
+            footer.Invalidate(); nav.Invalidate(); content.Invalidate();
             LayoutChrome();
         }
 
@@ -2745,10 +3892,21 @@ namespace InnoPack
                     bool placeholder = t.Tag != null && t.Text == (string)t.Tag;
                     t.BackColor = t.ReadOnly && t.Multiline ? T_LogBg : T_InputBg;
                     t.ForeColor = t.ReadOnly && t.Multiline ? T_LogFg : (placeholder ? T_Sub : T_Text);
+                    // 设置/关于面板里的行内输入框有自绘圆角底壳，必须保持无边框
+                    bool bareInput = t.Tag != null && (string)t.Tag == "input";
+                    if (bareInput || (t.ReadOnly && t.Multiline)) t.BorderStyle = BorderStyle.None;
+                    else t.BorderStyle = BorderStyle.FixedSingle;
                 }
                 else if (c is ListBox) { c.BackColor = T_ListBg; c.ForeColor = T_Text; }
                 else if (c is Label) { c.ForeColor = c.Font.Bold ? T_Text : T_Sub; }
                 else if (c is CheckBox) { c.ForeColor = T_Text; c.BackColor = Color.Transparent; }
+                else if (c is FlatBtn)
+                {
+                    FlatBtn fb = (FlatBtn)c;
+                    fb.BackColor = T_InputBg;
+                    fb.ForeColor = T_Text;
+                    fb.SetColors(T_InputBg, Blend(T_InputBg, T_Text, 0.06), Blend(T_InputBg, T_Text, 0.12), T_Text);
+                }
                 else if (c is Button && c != btnNext) { c.BackColor = T_InputBg; c.ForeColor = T_Text; }
                 else if (c is LinkLabel) c.ForeColor = T_Accent;
                 if (c.HasChildren) ThemeControls(c);
@@ -2802,137 +3960,447 @@ namespace InnoPack
         }
 
         // ==================================================================== 设置对话框
+        // ==================================================================== 设置 / 关于 面板的通用行式布局
+        //
+        // 参照 Clash Verge 那种样式：分组标题在上，下面一块圆角底板，
+        // 底板里每一行「左边文字 + 右边控件」横向排开，控件靠右对齐。
+        // 这样圆角底板和直角控件不会打架 —— 控件都收在右侧一列里。
+
+        const int RowH = 48;
+        const int CardPadV = 8;
+
+        /// <summary>分组标题（小号灰字）</summary>
+        Label GroupTitle(Control parent, string text, int x, int y, int w)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.ForeColor = T_Sub;
+            l.Font = new Font(Font.FontFamily, 9F);
+            l.SetBounds(x, y, w, 20);
+            l.BackColor = Color.Transparent;
+            l.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            parent.Controls.Add(l);
+            return l;
+        }
+
+        /// <summary>圆角底板：承载一组横向排列的选项行</summary>
+        Panel RoundedCard(Control parent, int x, int y, int w, int h)
+        {
+            DoubleBufferedPanel card = new DoubleBufferedPanel();
+            card.BackColor = T_Bg;
+            card.SetBounds(x, y, w, h);
+            card.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            card.Paint += delegate (object s, PaintEventArgs ev)
+            {
+                ev.Graphics.Clear(T_Bg);
+                Anim.Fill(ev.Graphics, new Rectangle(0, 0, card.Width, card.Height), 10, T_Card);
+            };
+            parent.Controls.Add(card);
+            return card;
+        }
+
+        /// <summary>行左边的说明文字</summary>
+        Label RowCaption(Control card, string text, int row)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.ForeColor = T_Text;
+            l.SetBounds(16, CardPadV + row * RowH + 14, 200, 22);
+            l.BackColor = Color.Transparent;
+            card.Controls.Add(l);
+            return l;
+        }
+
+        /// <summary>
+        /// 行右边的浅色输入栏：外面套一层自绘的圆角底色块，
+        /// 里面放无边框 TextBox —— 这样能得到图二那种「整条白底」的观感，
+        /// 单靠 TextBox 自己做不到（无边框时高度被字号锁死）。
+        /// </summary>
+        TextBox RowInput(Control card, string value, int row, int w)
+        {
+            int h = 30;
+            int top = CardPadV + row * RowH + 8;
+
+            DoubleBufferedPanel shell = new DoubleBufferedPanel();
+            shell.BackColor = T_Card;
+            shell.Tag = "inputshell";
+            shell.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            shell.SetBounds(0, top, w, h);
+            shell.Paint += delegate (object s, PaintEventArgs ev)
+            {
+                ev.Graphics.Clear(T_Card);
+                Anim.Fill(ev.Graphics, new Rectangle(0, 0, shell.Width, shell.Height), 6, T_InputBg);
+                Anim.Stroke(ev.Graphics, new Rectangle(0, 0, shell.Width, shell.Height), 6, T_Border, 1f);
+            };
+            card.Controls.Add(shell);
+
+            TextBox t = new TextBox();
+            t.Text = value;
+            t.BorderStyle = BorderStyle.None;
+            t.BackColor = T_InputBg;
+            t.ForeColor = T_Text;
+            t.TextAlign = HorizontalAlignment.Right;
+            t.Tag = "input";
+            t.SetBounds(12, 7, Math.Max(20, w - 24), 16);
+            shell.Controls.Add(t);
+            t.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            return t;
+        }
+
+        /// <summary>行右边的下拉框</summary>
+        ComboBox RowCombo(Control card, string[] items, int sel, int row, int w)
+        {
+            ComboBox c = new ComboBox();
+            c.DropDownStyle = ComboBoxStyle.DropDownList;
+            c.BackColor = T_InputBg;
+            c.ForeColor = T_Text;
+            c.Items.AddRange(items);
+            c.SelectedIndex = sel;
+            c.Tag = "combo";
+            c.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            c.SetBounds(0, CardPadV + row * RowH + 10, w, 26);
+            card.Controls.Add(c);
+            return c;
+        }
+
+        /// <summary>行最右侧的「…」按钮：点开可以自己选</summary>
+        FlatBtn RowEllipsis(Control card, int row)
+        {
+            FlatBtn b = new FlatBtn();
+            b.Text = "...";
+            b.Font = new Font(Font.FontFamily, 9F, FontStyle.Bold);
+            b.Size = new Size(38, 30);
+            b.Radius = 7;
+            b.Tag = "ellipsis";
+            b.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            b.SetColors(T_InputBg, Blend(T_InputBg, T_Text, 0.06), Blend(T_InputBg, T_Text, 0.12), T_Sub);
+            b.SetBounds(0, CardPadV + row * RowH + 8, 38, 30);
+            card.Controls.Add(b);
+            return b;
+        }
+
+        /// <summary>行右侧的状态徽标（已就绪 / 未找到）</summary>
+        Label RowStatus(Control card, int row, int w)
+        {
+            Label l = new Label();
+            l.Text = "";
+            l.TextAlign = ContentAlignment.MiddleRight;
+            l.BackColor = Color.Transparent;
+            l.Tag = "status";
+            l.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            l.SetBounds(0, CardPadV + row * RowH + 14, w, 22);
+            card.Controls.Add(l);
+            return l;
+        }
+
+        /// <summary>把底板里所有右侧控件的 Left 统一贴到右边缘</summary>
+        void AlignRowControls(Panel card)
+        {
+            int right = card.Width - 16;
+            foreach (Control c in card.Controls)
+            {
+                string tag = c.Tag as string;
+                if (tag == null) continue;
+                if (tag == "ellipsis" || tag == "combo" || tag == "status")
+                    c.Left = right - c.Width;
+                else if (tag == "inputshell")
+                    c.Left = right - c.Width;
+                else if (tag == "inputshell_btn")
+                    c.Left = right - 38 - 8 - c.Width;   // 给右侧 … 按钮让出位置
+            }
+        }
+
         void ShowSettings()
         {
-            using (Form f = new Form())
+            if (SlideBusy) return;
+            slidePanelWidth = Math.Max(480, Math.Min(600, ClientSize.Width - 120));
+            int pw = slidePanelWidth;
+            int padX = 24;
+            // 给右侧滚动条留出位置，否则输入框会紧贴滚动条
+            int cardW = pw - padX * 2 - 16;
+
+            Panel page = new Panel();
+            page.BackColor = T_Bg;
+
+            // 关闭按钮：右上角小叉（与「关于」面板同位置同尺寸）
+            FlatBtn bClose = new FlatBtn();
+            bClose.Size = new Size(34, 34);
+            bClose.Radius = 8;
+            bClose.SetIcon(AnimIcon.Kind.Close);
+            bClose.SetColors(Color.Transparent, T_TileHover, Blend(T_TileHover, T_Text, 0.10), T_Text);
+            bClose.SetTextColor(T_Sub);
+            bClose.SetBounds(pw - 56, 20, 34, 34);
+            bClose.Click += delegate { CloseSlidePanel(); };
+            page.Controls.Add(bClose);
+
+            Label t = new Label();
+            t.Text = Tr("settings");
+            t.Font = new Font(Font.FontFamily, 15F, FontStyle.Bold);
+            t.ForeColor = T_Text;
+            t.SetBounds(padX, 22, pw - 100, 32);
+            t.BackColor = Color.Transparent;
+            page.Controls.Add(t);
+
+            // ---- 可滚动主体
+            Panel body = new Panel();
+            body.AutoScroll = true;
+            body.BackColor = T_Bg;
+            body.SetBounds(0, 70, pw, 1);
+            page.Controls.Add(body);
+
+            int y = 0;
+
+            // ==== 外观
+            GroupTitle(body, Loc("外观", "Appearance", "外観"), padX, y, cardW); y += 24;
+            Panel cardTheme = RoundedCard(body, padX, y, cardW, CardPadV * 2 + RowH * 2);
+            int ctW = 170;
+            string[] themes = new string[] {
+                Loc("白色", "White", "ホワイト"),
+                Loc("黑色", "Black", "ブラック"),
+                Loc("灰色", "Gray", "グレー"),
+                Loc("OLED 极致黑", "OLED Black", "OLED ブラック"),
+                Loc("淡蓝色", "Light Blue", "ライトブルー") };
+            RowCaption(cardTheme, Loc("主题", "Theme", "テーマ"), 0);
+            ComboBox cTheme = RowCombo(cardTheme, themes, ThemeIndex(ThemeId), 0, ctW);
+            RowCaption(cardTheme, Loc("界面语言", "Language", "言語"), 1);
+            ComboBox cLang = RowCombo(cardTheme, new string[] { "简体中文", "English", "日本语" },
+                Settings.Language == "en" ? 1 : (Settings.Language == "ja" ? 2 : 0), 1, ctW);
+            y = cardTheme.Bottom + 22;
+
+            // ==== 新建项目的默认值
+            GroupTitle(body, Loc("新建项目的默认值", "Defaults for new projects", "新規プロジェクトの既定値"), padX, y, cardW); y += 24;
+            Panel cardDef = RoundedCard(body, padX, y, cardW, CardPadV * 2 + RowH * 4);
+            int inW = 260;
+
+            RowCaption(cardDef, Loc("输出目录", "Output folder", "出力先"), 0);
+            TextBox tOut = RowInput(cardDef, Settings.OutputDir, 0, inW - 46);
+            tOut.Width = Math.Max(60, inW - 46);
+            MarkWithButton(tOut);
+            FlatBtn bOut = RowEllipsis(cardDef, 0);
+            bOut.Click += delegate
             {
-                f.Text = Tr("settings");
-                f.AutoScaleMode = AutoScaleMode.None;
-                f.Font = Font;
-                f.FormBorderStyle = FormBorderStyle.FixedDialog;
-                f.MaximizeBox = false; f.MinimizeBox = false;
-                f.StartPosition = FormStartPosition.CenterParent;
-                f.ClientSize = new Size(580, 440);
-                f.BackColor = T_Bg;
-
-                int y = 16;
-                int labelW = 150, fieldX = 180, fieldW = 350;
-
-                Func<string, Label> L = delegate (string txt)
+                using (FolderBrowserDialog d = new FolderBrowserDialog())
                 {
-                    Label l = new Label();
-                    l.Text = txt;
-                    l.SetBounds(20, y + 4, labelW, 22);
-                    l.ForeColor = T_Sub;
-                    f.Controls.Add(l);
-                    return l;
-                };
-                Func<string[], int, ComboBox> CB = delegate (string[] items, int sel)
+                    if (Directory.Exists(tOut.Text)) d.SelectedPath = tOut.Text;
+                    if (d.ShowDialog(this) == DialogResult.OK) tOut.Text = d.SelectedPath;
+                }
+            };
+
+            RowCaption(cardDef, Loc("默认团队", "Default team", "既定チーム"), 1);
+            TextBox tTeam = RowInput(cardDef, Settings.Team, 1, inW);
+
+            RowCaption(cardDef, Loc("默认邮箱", "Default email", "既定メール"), 2);
+            TextBox tMail = RowInput(cardDef, Settings.Email, 2, inW);
+
+            RowCaption(cardDef, Loc("默认网站", "Default website", "既定サイト"), 3);
+            TextBox tWeb = RowInput(cardDef, Settings.Website, 3, inW);
+            y = cardDef.Bottom + 22;
+
+            // ==== 构建环境
+            GroupTitle(body, Loc("构建环境", "Build environment", "ビルド環境"), padX, y, cardW); y += 24;
+            Panel cardEnv = RoundedCard(body, padX, y, cardW, CardPadV * 2 + RowH * 4 + 8);
+
+            RowCaption(cardEnv, "Inno Setup", 0);
+            Label sInno = RowStatus(cardEnv, 0, 120);
+
+            RowCaption(cardEnv, "WiX Toolset", 1);
+            Label sWix = RowStatus(cardEnv, 1, 120);
+
+            RowCaption(cardEnv, Loc("ISCC.exe 路径", "ISCC.exe path", "ISCC.exe のパス"), 2);
+            TextBox tIscc = RowInput(cardEnv, Settings.IsccPath, 2, inW - 46);
+            MarkWithButton(tIscc);
+            FlatBtn bIscc = RowEllipsis(cardEnv, 2);
+
+            RowCaption(cardEnv, Loc("wix.dll 路径", "wix.dll path", "wix.dll のパス"), 3);
+            TextBox tWix = RowInput(cardEnv, Settings.WixDllPath, 3, inW - 46);
+            MarkWithButton(tWix);
+            FlatBtn bWix = RowEllipsis(cardEnv, 3);
+            y = cardEnv.Bottom + 14;
+
+            // 环境检测说明
+            Label envTip = new Label();
+            envTip.Text = Loc("路径留空则自动查找；填写后优先使用指定路径。",
+                              "Leave empty to auto-detect; a given path takes priority.",
+                              "空欄なら自動検出。入力するとそのパスを優先します。");
+            envTip.ForeColor = T_Sub;
+            envTip.Font = new Font(Font.FontFamily, 8.5F);
+            envTip.BackColor = Color.Transparent;
+            envTip.SetBounds(padX + 4, y, cardW - 8, 18);
+            envTip.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            body.Controls.Add(envTip);
+
+            Action checkEnv = delegate
+            {
+                SetupBuilder.CustomIscc = tIscc.Text.Trim();
+                SetupBuilder.CustomWixDll = tWix.Text.Trim();
+                bool okInno = SetupBuilder.FindIscc() != null;
+                bool okWix = SetupBuilder.FindWix() != null;
+                Color good = IsDark ? Color.FromArgb(110, 200, 150) : Color.FromArgb(38, 140, 92);
+                Color bad = IsDark ? Color.FromArgb(235, 130, 120) : Color.FromArgb(196, 70, 60);
+                sInno.Text = okInno ? Loc("已就绪", "Ready", "準備完了") : Loc("未找到", "Missing", "見つかりません");
+                sInno.ForeColor = okInno ? good : bad;
+                sWix.Text = okWix ? Loc("已就绪", "Ready", "準備完了") : Loc("未找到", "Missing", "見つかりません");
+                sWix.ForeColor = okWix ? good : bad;
+            };
+
+            bIscc.Click += delegate
+            {
+                OpenFileDialog d = new OpenFileDialog();
+                d.Title = "选择 ISCC.exe";
+                d.Filter = "ISCC.exe|ISCC.exe|可执行文件 (*.exe)|*.exe";
+                if (File.Exists(tIscc.Text)) d.FileName = tIscc.Text;
+                if (d.ShowDialog(this) == DialogResult.OK) { tIscc.Text = d.FileName; checkEnv(); }
+            };
+            bWix.Click += delegate
+            {
+                OpenFileDialog d = new OpenFileDialog();
+                d.Title = "选择 wix.dll";
+                d.Filter = "wix.dll|wix.dll|动态库 (*.dll)|*.dll";
+                if (File.Exists(tWix.Text)) d.FileName = tWix.Text;
+                if (d.ShowDialog(this) == DialogResult.OK) { tWix.Text = d.FileName; checkEnv(); }
+            };
+            checkEnv();
+
+            // ==== 底部操作条
+            Panel actions = new Panel();
+            actions.BackColor = T_Bg;
+            page.Controls.Add(actions);
+
+            FlatBtn bOk = new FlatBtn();
+            bOk.Text = Tr("save");
+            bOk.Font = new Font(Font.FontFamily, 9.5F, FontStyle.Bold);
+            bOk.Size = new Size(120, 36);
+            bOk.Radius = 8;
+            bOk.SetColors(T_Accent, T_AccentHover, Blend(T_Accent, Color.Black, 0.22), Color.White);
+            actions.Controls.Add(bOk);
+
+            FlatBtn bReset = new FlatBtn();
+            bReset.Text = Loc("恢复默认", "Reset", "初期化");
+            bReset.Font = new Font(Font.FontFamily, 9.5F);
+            bReset.Size = new Size(110, 36);
+            bReset.Radius = 8;
+            bReset.SetColors(T_InputBg, Blend(T_InputBg, T_Text, 0.06), Blend(T_InputBg, T_Text, 0.12), T_Text);
+            bReset.SetBorderColor(T_Border);
+            actions.Controls.Add(bReset);
+
+            bOk.SetBounds(Math.Max(0, pw - 148), 14, 120, 36);
+            bReset.SetBounds(Math.Max(0, pw - 270), 14, 110, 36);
+
+            Action layout = delegate
+            {
+                int hh = page.ClientSize.Height;
+                int ww = page.ClientSize.Width;
+                body.SetBounds(0, 70, ww, Math.Max(60, hh - 70 - 64));
+                actions.SetBounds(0, Math.Max(0, hh - 64), ww, 64);
+                bOk.SetBounds(Math.Max(8, ww - 24 - 120), 14, 120, 36);
+                bReset.SetBounds(Math.Max(8, ww - 24 - 120 - 10 - 110), 14, 110, 36);
+                bClose.SetBounds(Math.Max(8, ww - 56), 20, 34, 34);
+                bClose.BringToFront();
+
+                int cw = ww - padX * 2 - 16;
+                foreach (Panel card in new Panel[] { cardTheme, cardDef, cardEnv })
                 {
-                    ComboBox c = new ComboBox();
-                    c.DropDownStyle = ComboBoxStyle.DropDownList;
-                    c.SetBounds(fieldX, y, fieldW, 24);
-                    c.Items.AddRange(items);
-                    c.SelectedIndex = sel;
-                    f.Controls.Add(c);
-                    y += 38;
-                    return c;
-                };
-                Func<string, TextBox> TB = delegate (string val)
-                {
-                    TextBox t = new TextBox();
-                    t.Text = val;
-                    t.SetBounds(fieldX, y, fieldW, 24);
-                    f.Controls.Add(t);
-                    y += 38;
-                    return t;
-                };
+                    if (card == null) continue;
+                    card.Width = cw;
+                    AlignRowControls(card);
+                }
+                // 顶部文字与提示跟着变宽
+                t.Width = Math.Max(80, ww - 100);
+                envTip.Width = Math.Max(80, cw - 8);
+                actions.BringToFront();
+            };
+            page.Resize += delegate { layout(); };
 
-                L(Tr("setui"));
-                ComboBox cLang = CB(new string[] { "简体中文", "English", "日本语" }, Settings.Language == "en" ? 1 : (Settings.Language == "ja" ? 2 : 0));
-                L(Tr("settheme"));
-                ComboBox cTheme = CB(new string[] { Tr("light"), Tr("dark") }, IsDark ? 1 : 0);
-                L(Tr("setout"));
-                Panel outRow = new Panel(); outRow.SetBounds(fieldX, y, fieldW, 26); f.Controls.Add(outRow);
-                TextBox tOut = new TextBox(); tOut.Text = Settings.OutputDir; tOut.SetBounds(0, 0, fieldW - 80, 24); outRow.Controls.Add(tOut);
-                Button bOut = new Button(); bOut.Text = "..."; bOut.SetBounds(fieldW - 74, -1, 38, 26);
-                bOut.Click += delegate
-                {
-                    using (FolderBrowserDialog d = new FolderBrowserDialog())
-                    {
-                        if (Directory.Exists(tOut.Text)) d.SelectedPath = tOut.Text;
-                        if (d.ShowDialog(f) == DialogResult.OK) tOut.Text = d.SelectedPath;
-                    }
-                };
-                outRow.Controls.Add(bOut);
-                y += 38;
-                L(Tr("setteam"));
-                TextBox tTeam = TB(Settings.Team);
-                L(Tr("setemail"));
-                TextBox tMail = TB(Settings.Email);
-                L(Tr("setweb"));
-                TextBox tWeb = TB(Settings.Website);
-
-                Label envLine = new Label();
-                envLine.SetBounds(20, y + 2, 540, 40);
-                envLine.ForeColor = T_Sub;
-                f.Controls.Add(envLine);
-                y += 46;
-
-                Button bCheck = new Button();
-                bCheck.Text = Tr("checkenv");
-                bCheck.SetBounds(20, y, 160, 30);
-                f.Controls.Add(bCheck);
-                Button bInstall = new Button();
-                bInstall.Text = Tr("instenv");
-                bInstall.SetBounds(190, y, 160, 30);
-                bInstall.Visible = false;
-                f.Controls.Add(bInstall);
-
-                Action checkEnv = delegate
-                {
-                    bool okInno = SetupBuilder.FindIscc() != null;
-                    bool okWix = SetupBuilder.FindWix() != null;
-                    bool allOk = okInno && okWix;
-                    envLine.Text = (allOk ? Tr("envok") : Tr("envbad")) +
-                        "\r\n    Inno Setup (ISCC.exe): " + (okInno ? "[OK]" : "[MISSING]") +
-                        "      WiX Toolset: " + (okWix ? "[OK]" : "[MISSING]");
-                    envLine.ForeColor = allOk ? Color.FromArgb(60, 150, 90) : Color.FromArgb(190, 90, 70);
-                    bInstall.Visible = !allOk;
-                };
-                bCheck.Click += delegate { checkEnv(); };
-                bInstall.Click += delegate { DownloadMissing(); checkEnv(); };
-
-                Button bOk = new Button();
-                bOk.Text = Tr("save");
-                bOk.SetBounds(450, 392, 100, 32);
-                bOk.DialogResult = DialogResult.OK;
-                f.Controls.Add(bOk);
-                Button bCancel = new Button();
-                bCancel.Text = Tr("cancel");
-                bCancel.SetBounds(340, 392, 100, 32);
-                bCancel.DialogResult = DialogResult.Cancel;
-                f.Controls.Add(bCancel);
-                f.AcceptButton = bOk;
-                f.CancelButton = bCancel;
-
-                checkEnv();
-                if (f.ShowDialog(this) != DialogResult.OK) return;
-
-                Settings.Language = cLang.SelectedIndex == 1 ? "en" : (cLang.SelectedIndex == 2 ? "ja" : "zh");
-                Settings.Theme = cTheme.SelectedIndex == 1 ? "dark" : "light";
-                Settings.OutputDir = tOut.Text.Trim();
-                Settings.Team = tTeam.Text.Trim();
-                Settings.Email = tMail.Text.Trim();
-                Settings.Website = tWeb.Text.Trim();
+            bReset.Click += delegate
+            {
+                Settings.Theme = "white";
+                Settings.Language = "zh";
+                Settings.OutputDir = "";
+                Settings.Team = "";
+                Settings.Email = "";
+                Settings.Website = "";
+                Settings.IsccPath = "";
+                Settings.WixDllPath = "";
+                Settings.DotnetPath = "";
+                SetupBuilder.CustomIscc = "";
+                SetupBuilder.CustomWixDll = "";
+                SetupBuilder.CustomDotnet = "";
+                Font = new Font("Microsoft YaHei UI", 9F);
                 SaveSettings();
                 ApplyTheme();
                 ApplyUiLanguage();
                 ApplyDefaults(false);
+                CloseSlidePanel();
+            };
+
+            bOk.Click += delegate
+            {
+                Settings.Language = cLang.SelectedIndex == 1 ? "en" : (cLang.SelectedIndex == 2 ? "ja" : "zh");
+                Settings.Theme = ThemeIdFromIndex(cTheme.SelectedIndex);
+                Settings.OutputDir = tOut.Text.Trim();
+                Settings.Team = tTeam.Text.Trim();
+                Settings.Email = tMail.Text.Trim();
+                Settings.Website = tWeb.Text.Trim();
+                Settings.IsccPath = tIscc.Text.Trim();
+                Settings.WixDllPath = tWix.Text.Trim();
+                SetupBuilder.CustomIscc = Settings.IsccPath;
+                SetupBuilder.CustomWixDll = Settings.WixDllPath;
+                SaveSettings();
+                ApplyTheme();
+                ApplyUiLanguage();
+                ApplyDefaults(false);
+                CloseSlidePanel();
+            };
+
+            // 主题下拉即时预览
+            cTheme.SelectedIndexChanged += delegate
+            {
+                string id = ThemeIdFromIndex(cTheme.SelectedIndex);
+                if (Settings.Theme == id) return;
+                Settings.Theme = id;
+                ApplyTheme();
+            };
+
+            OpenSlidePanel(page, pw);
+            layout();
+            BeginInvoke((MethodInvoker)delegate { layout(); });
+        }
+
+        /// <summary>把输入栏标记为「右侧还有 … 按钮」，布局时让开按钮宽度</summary>
+        void MarkWithButton(Control textBox)
+        {
+            if (textBox != null && textBox.Parent != null)
+            {
+                textBox.Parent.Tag = "inputshell_btn";
+                textBox.Parent.Width = Math.Max(60, textBox.Parent.Width);
             }
         }
 
-        /// <summary>把设置里的“默认值”填进空着的输入框</summary>
+
+        static int ThemeIndex(string id)
+        {
+            switch (id)
+            {
+                case "white": return 0;
+                case "dark": return 1;
+                case "gray": return 2;
+                case "oled": return 3;
+                case "blue": return 4;
+                default: return 0;
+            }
+        }
+
+        static string ThemeIdFromIndex(int i)
+        {
+            switch (i)
+            {
+                case 1: return "dark";
+                case 2: return "gray";
+                case 3: return "oled";
+                case 4: return "blue";
+                default: return "white";
+            }
+        }
         void ApplyDefaults(bool overwrite)
         {
             Func<TextBox, bool> empty = delegate (TextBox t) { return t != null && (t.Text.Trim().Length == 0 || (t.Tag != null && (string)t.Tag == t.Text)); };
@@ -3042,7 +4510,7 @@ namespace InnoPack
             new string[]{"step4","高级选项","Advanced options","詳細オプション"},
             new string[]{"step5","打包安装程序","Build installer","インストーラーを作成"},
             new string[]{"tip","小提示","Tips","ヒント"},
-            new string[]{"tipbody","· 可把文件/文件夹直接拖进列表\r\n· 支持导入 VB .lst 与 InstallShield .iwz\r\n· 右上角齿轮打开设置","· Drag files/folders into the list\r\n· Import VB .lst and InstallShield .iwz\r\n· Gear icon opens Settings","· ファイル/フォルダーをドラッグ＆ドロップ\r\n· VB .lst と InstallShield .iwz をインポート\r\n· 歯車アイコンで設定"},
+            new string[]{"tipbody","· 可把文件/文件夹直接拖进列表\r\n· 支持导入 VB .lst 与 InstallShield .iwz\r\n· 左下角齿轮打开设置","· Drag files/folders into the list\r\n· Import VB .lst and InstallShield .iwz\r\n· Gear icon opens Settings","· ファイル/フォルダーをドラッグ＆ドロップ\r\n· VB .lst と InstallShield .iwz をインポート\r\n· 歯車アイコンで設定"},
             new string[]{"prev","< 上一步","< Back","< 戻る"},
             new string[]{"next","下一步 >","Next >","次へ >"},
             new string[]{"cancel","取消","Cancel","キャンセル"},
@@ -3092,6 +4560,11 @@ namespace InnoPack
             new string[]{"settheme","主题：","Theme:","テーマ："},
             new string[]{"light","亮色","Light","ライト"},
             new string[]{"dark","暗色","Dark","ダーク"},
+            new string[]{"thwhite","白色","White","ホワイト"},
+            new string[]{"thblack","黑色","Black","ブラック"},
+            new string[]{"thgray","灰色","Gray","グレー"},
+            new string[]{"tholed","OLED 极致黑","OLED Black","OLED ブラック"},
+            new string[]{"thblue","淡蓝色","Light Blue","ライトブルー"},
             new string[]{"setout","默认输出目录：","Default output folder:","既定の出力先："},
             new string[]{"setteam","默认团队 / 开发者：","Default team / developer:","既定のチーム / 開発者："},
             new string[]{"setemail","默认邮箱：","Default email:","既定のメール："},
@@ -3123,173 +4596,223 @@ namespace InnoPack
         // ==================================================================== 关于窗口
         void ShowAbout()
         {
-            using (Form f = new Form())
+            if (SlideBusy) return;
+            slidePanelWidth = Math.Max(500, Math.Min(620, ClientSize.Width - 100));
+            int pw = slidePanelWidth;
+            int padX = 24;
+            // 给右侧滚动条留出位置
+            int cardW = pw - padX * 2 - 16;
+
+            Panel page = new Panel();
+            page.BackColor = T_Bg;
+
+            // 关闭按钮：右上角小叉
+            FlatBtn bClose = new FlatBtn();
+            bClose.Size = new Size(34, 34);
+            bClose.Radius = 8;
+            bClose.SetIcon(AnimIcon.Kind.Close);
+            bClose.SetColors(Color.Transparent, T_TileHover, Blend(T_TileHover, T_Text, 0.10), T_Text);
+            bClose.SetTextColor(T_Sub);
+            bClose.SetBounds(pw - 56, 20, 34, 34);
+            bClose.Click += delegate { CloseSlidePanel(); };
+            page.Controls.Add(bClose);
+
+            // ---- 品牌区：图标 + 名称 + 版本
+            PictureBox logo = new PictureBox();
+            logo.SizeMode = PictureBoxSizeMode.Zoom;
+            logo.BackColor = Color.Transparent;
+            logo.Image = CreateLogoImage(44);
+            logo.SetBounds(padX, 22, 44, 44);
+            page.Controls.Add(logo);
+
+            Label name = new Label();
+            name.Text = About.AppNameEn;
+            name.Font = new Font(Font.FontFamily, 16F, FontStyle.Bold);
+            name.ForeColor = T_Text;
+            name.AutoSize = true;
+            name.BackColor = Color.Transparent;
+            name.Location = new Point(padX + 56, 24);
+            page.Controls.Add(name);
+
+            Label ver = new Label();
+            ver.Text = "v" + About.Version;
+            ver.Font = new Font(Font.FontFamily, 9F);
+            ver.ForeColor = T_Sub;
+            ver.AutoSize = true;
+            ver.BackColor = Color.Transparent;
+            ver.Location = new Point(padX + 58, 52);
+            page.Controls.Add(ver);
+
+            // ---- 可滚动主体
+            Panel body = new Panel();
+            body.AutoScroll = true;
+            body.BackColor = T_Bg;
+            body.SetBounds(0, 88, pw, 1);
+            page.Controls.Add(body);
+
+            int y = 0;
+
+            // ==== 签名信息（行式，右侧是对应的值/链接）
+            GroupTitle(body, Loc("签名信息", "Signature", "署名"), padX, y, cardW); y += 24;
+            Panel cardSign = RoundedCard(body, padX, y, cardW, CardPadV * 2 + RowH * 4);
+            int valW = 240;
+            int valRight = cardW - 16;
+
+            RowCaption(cardSign, Loc("开发者", "Developer", "開発者"), 0);
+            Label vDev = new Label();
+            vDev.Text = About.Author;
+            vDev.ForeColor = T_Text;
+            vDev.BackColor = Color.Transparent;
+            vDev.TextAlign = ContentAlignment.MiddleRight;
+            vDev.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            vDev.SetBounds(valRight - valW, CardPadV + 14, valW, 22);
+            cardSign.Controls.Add(vDev);
+
+            RowCaption(cardSign, Loc("联系邮箱", "Email", "メール"), 1);
+            LinkLabel mail = new LinkLabel();
+            mail.Text = About.Email;
+            mail.LinkColor = T_Accent;
+            mail.ActiveLinkColor = T_AccentHover;
+            mail.LinkBehavior = LinkBehavior.HoverUnderline;
+            mail.BackColor = Color.Transparent;
+            mail.TextAlign = ContentAlignment.MiddleRight;
+            mail.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            mail.SetBounds(valRight - valW, CardPadV + RowH + 14, valW, 22);
+            mail.LinkClicked += delegate
             {
-                f.Text = Loc("关于 " + About.AppNameZh, "About " + About.AppNameEn, About.AppNameEn + " について");
-                f.AutoScaleMode = AutoScaleMode.None;
-                f.Font = Font;
-                f.FormBorderStyle = FormBorderStyle.FixedDialog;
-                f.MaximizeBox = false; f.MinimizeBox = false;
-                f.StartPosition = FormStartPosition.CenterParent;
-                f.ClientSize = new Size(660, 600);
-                f.BackColor = T_Bg;
+                try { Process.Start("mailto:" + About.Email); }
+                catch (Exception ex) { MessageBox.Show(page, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+            };
+            cardSign.Controls.Add(mail);
 
-                // ---- 标题
-                Label title = new Label();
-                title.Text = About.AppNameEn + "  v" + About.Version;
-                title.Font = new Font(Font.FontFamily, 15F, FontStyle.Bold);
-                title.ForeColor = T_Text;
-                title.SetBounds(22, 16, 400, 32);
-                f.Controls.Add(title);
-
-                Label sub = new Label();
-                sub.Text = Loc("图形化安装包制作工具",
-                               "Graphical installer builder powered by Inno Setup",
-                               "Inno Setup ベースのインストーラー作成ツール");
-                sub.ForeColor = T_Sub;
-                sub.SetBounds(24, 50, 400, 20);
-                f.Controls.Add(sub);
-
-                // ---- 开发者信息
-                int y = 86;
-                Label devL = new Label();
-                devL.Text = Loc("开发者：", "Developer: ", "開発者：");
-                devL.ForeColor = T_Sub;
-                devL.SetBounds(24, y, 90, 22);
-                f.Controls.Add(devL);
-                Label devV = new Label();
-                devV.Text = About.Author;
-                devV.ForeColor = T_Text;
-                devV.SetBounds(110, y, 200, 22);
-                f.Controls.Add(devV);
-                y += 30;
-
-                Label blogL = new Label();
-                blogL.Text = Loc("开发者博客：", "Blog: ", "ブログ：");
-                blogL.ForeColor = T_Sub;
-                blogL.SetBounds(24, y, 90, 22);
-                f.Controls.Add(blogL);
-                LinkLabel blog = new LinkLabel();
-                blog.Text = About.Blog;
-                blog.LinkColor = T_Accent;
-                blog.ActiveLinkColor = T_AccentHover;
-                blog.SetBounds(110, y, 300, 22);
-                blog.LinkClicked += delegate
-                {
-                    try { Process.Start(About.BlogUrl); }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show(f, ex.Message, f.Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    }
-                };
-                f.Controls.Add(blog);
-                y += 30;
-
-                Label cpL = new Label();
-                cpL.Text = Loc("版权所有：", "Copyright: ", "著作権：");
-                cpL.ForeColor = T_Sub;
-                cpL.SetBounds(24, y, 90, 22);
-                f.Controls.Add(cpL);
-                Label cpV = new Label();
-                cpV.Text = About.Copyright;
-                cpV.ForeColor = T_Text;
-                cpV.SetBounds(110, y, 460, 22);
-                f.Controls.Add(cpV);
-                y += 34;
-
-                // ---- 版权声明 / 用户许可协议按钮
-                Button bCopy = new Button();
-                bCopy.Text = Loc("版权声明", "Copyright notice", "著作権聲明");
-                bCopy.SetBounds(24, y, 130, 30);
-                bCopy.Click += delegate { ShowDoc("版权声明", "COPYRIGHT.txt"); };
-                f.Controls.Add(bCopy);
-
-                Button bLic = new Button();
-                bLic.Text = Loc("用户许可协议", "License agreement", "ライセンス");
-                bLic.SetBounds(164, y, 140, 30);
-                bLic.Click += delegate { ShowDoc("用户许可协议", "LICENSE.txt"); };
-                f.Controls.Add(bLic);
-                y += 42;
-
-                // ---- 底部：更新日志
-                Label clL = new Label();
-                clL.Text = Loc("更新日志", "Changelog", "更新履歴");
-                clL.Font = new Font(Font.FontFamily, 10F, FontStyle.Bold);
-                clL.ForeColor = T_Text;
-                clL.SetBounds(24, y, 200, 24);
-                f.Controls.Add(clL);
-                y += 28;
-
-                TextBox cl = new TextBox();
-                cl.Multiline = true;
-                cl.ReadOnly = true;
-                cl.ScrollBars = ScrollBars.Vertical;
-                cl.WordWrap = true;
-                cl.BackColor = T_InputBg;
-                cl.ForeColor = T_Text;
-                cl.SetBounds(24, y, 612, 470 - y);
-                string text = About.LoadDoc("CHANGELOG.txt");
-                cl.Text = text != null ? text : About.MissingDoc("CHANGELOG.txt");
-                f.Controls.Add(cl);
-
-                Button bOk = new Button();
-                bOk.Text = Tr("ok");
-                bOk.SetBounds(546, 486, 90, 32);
-                bOk.DialogResult = DialogResult.OK;
-                f.Controls.Add(bOk);
-                Button bDocs = new Button();
-                bDocs.Text = Loc("打开文档目录", "Open docs folder", "docs を開く");
-                bDocs.SetBounds(406, 486, 130, 32);
-                bDocs.Click += delegate
-                {
-                    try { Process.Start(About.DocDir()); }
-                    catch (Exception ex) { MessageBox.Show(f, ex.Message, f.Text); }
-                };
-                f.Controls.Add(bDocs);
-
-                f.AcceptButton = bOk;
-                f.CancelButton = bOk;
-                f.ShowDialog(this);
-            }
-        }
-
-        /// <summary>弹出指定文档（版权声明 / 许可协议）的阅读窗口</summary>
-        void ShowDoc(string caption, string fileName)
-        {
-            using (Form f = new Form())
+            RowCaption(cardSign, Loc("开发者博客", "Blog", "ブログ"), 2);
+            LinkLabel blog = new LinkLabel();
+            blog.Text = About.Blog;
+            blog.LinkColor = T_Accent;
+            blog.ActiveLinkColor = T_AccentHover;
+            blog.LinkBehavior = LinkBehavior.HoverUnderline;
+            blog.BackColor = Color.Transparent;
+            blog.TextAlign = ContentAlignment.MiddleRight;
+            blog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            blog.SetBounds(valRight - valW, CardPadV + RowH * 2 + 14, valW, 22);
+            blog.LinkClicked += delegate
             {
-                f.Text = caption + " - " + fileName;
-                f.AutoScaleMode = AutoScaleMode.None;
-                f.Font = Font;
-                f.StartPosition = FormStartPosition.CenterParent;
-                f.ClientSize = new Size(660, 560);
-                f.BackColor = T_Bg;
-                f.ShowIcon = false;
-                f.MinimizeBox = false;
+                try { Process.Start(About.BlogUrl); }
+                catch (Exception ex) { MessageBox.Show(page, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+            };
+            cardSign.Controls.Add(blog);
 
-                TextBox t = new TextBox();
-                t.Multiline = true;
-                t.ReadOnly = true;
-                t.ScrollBars = ScrollBars.Vertical;
-                t.WordWrap = true;
-                t.BackColor = T_InputBg;
-                t.ForeColor = T_Text;
-                t.SetBounds(14, 14, 632, 496);
-                string text = About.LoadDoc(fileName);
-                t.Text = text != null ? text : About.MissingDoc(fileName);
-                f.Controls.Add(t);
+            RowCaption(cardSign, Loc("版权所有", "Copyright", "著作権"), 3);
+            Label vCp = new Label();
+            vCp.Text = "© " + DateTime.Now.Year + " zcagz";
+            vCp.ForeColor = T_Text;
+            vCp.BackColor = Color.Transparent;
+            vCp.TextAlign = ContentAlignment.MiddleRight;
+            vCp.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            vCp.SetBounds(valRight - valW, CardPadV + RowH * 3 + 14, valW, 22);
+            cardSign.Controls.Add(vCp);
+            y = cardSign.Bottom + 22;
 
-                Button bOk = new Button();
-                bOk.Text = Tr("ok");
-                bOk.SetBounds(556, 518, 90, 30);
-                bOk.DialogResult = DialogResult.OK;
-                f.Controls.Add(bOk);
-                f.AcceptButton = bOk;
-                f.CancelButton = bOk;
-                f.ShowDialog(this);
+            // ==== 文档：标签页 + 圆角底板
+            string[] tabTitles = new string[] {
+                Loc("更新日志", "Changelog", "更新履歴"),
+                Loc("版权声明", "Copyright notice", "著作権聲明"),
+                Loc("用户许可协议", "License agreement", "使用許諾契約") };
+            string[] tabFiles = new string[] { "CHANGELOG.txt", "COPYRIGHT.txt", "LICENSE.txt" };
+
+            Panel tabBar = new Panel();
+            tabBar.BackColor = Color.Transparent;
+            tabBar.SetBounds(padX, y, cardW, 34);
+            tabBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            body.Controls.Add(tabBar);
+
+            Panel docCard = RoundedCard(body, padX, y + 42, cardW, 200);
+            RichTextBox doc = new RichTextBox();
+            doc.BorderStyle = BorderStyle.None;
+            doc.ReadOnly = true;
+            doc.BackColor = T_Card;
+            doc.ForeColor = T_Text;
+            doc.Font = new Font("Consolas", 9.5F);
+            doc.DetectUrls = true;
+            doc.SetBounds(14, 14, Math.Max(40, cardW - 28), 172);
+            doc.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            docCard.Controls.Add(doc);
+
+            FlatBtn[] tabs = new FlatBtn[3];
+            Action<int> selectTab = delegate (int idx)
+            {
+                for (int i = 0; i < tabs.Length; i++)
+                {
+                    bool on = (i == idx);
+                    tabs[i].SetColors(on ? T_Accent : T_InputBg,
+                                      on ? T_AccentHover : Blend(T_InputBg, T_Text, 0.06),
+                                      Blend(T_Accent, Color.Black, 0.22),
+                                      on ? Color.White : T_Text);
+                    tabs[i].SetBorderColor(on ? T_Accent : T_Border);
+                }
+                string txt = About.LoadDoc(tabFiles[idx]);
+                if (txt == null) txt = About.MissingDoc(tabFiles[idx]);
+                doc.Text = txt.Replace("\r\n", "\n").Replace("\n", "\r\n");
+                doc.SelectionStart = 0;
+                doc.SelectionLength = 0;
+            };
+
+            for (int i = 0; i < 3; i++)
+            {
+                FlatBtn b = new FlatBtn();
+                b.Text = tabTitles[i];
+                b.Font = new Font(Font.FontFamily, 8.5F);
+                b.Size = new Size(i == 0 ? 86 : 96, 32);
+                b.Radius = 7;
+                int idx = i;
+                b.Click += delegate { selectTab(idx); };
+                tabBar.Controls.Add(b);
+                tabs[i] = b;
             }
-        }
 
+            Action layout = delegate
+            {
+                int hh = page.ClientSize.Height;
+                int ww = page.ClientSize.Width;
+                int cw = ww - padX * 2 - 16;
+
+                bClose.SetBounds(Math.Max(8, ww - 56), 20, 34, 34);
+                bClose.BringToFront();
+
+                body.SetBounds(0, 88, ww, Math.Max(120, hh - 88 - 16));
+
+                // 卡片跟着变宽，右侧值右对齐
+                cardSign.Width = cw;
+                tabBar.Width = cw;
+                docCard.Width = cw;
+
+                int tabX = 0;
+                foreach (FlatBtn b in tabs) { b.Left = tabX; tabX += b.Width + 8; }
+
+                // 文档区高度：撑满剩余空间，但给底部留一点余量
+                int docTop = y + 42;
+                int docH = Math.Max(120, hh - 88 - docTop - 20);
+                docCard.Height = docH;
+                doc.SetBounds(14, 14, Math.Max(40, docCard.Width - 28), Math.Max(40, docH - 28));
+
+                // 签名信息的值列跟着右移
+                int vRight = cw - 16;
+                int vw = Math.Min(240, Math.Max(120, cw / 2));
+                vDev.SetBounds(vRight - vw, CardPadV + 14, vw, 22);
+                mail.SetBounds(vRight - vw, CardPadV + RowH + 14, vw, 22);
+                blog.SetBounds(vRight - vw, CardPadV + RowH * 2 + 14, vw, 22);
+                vCp.SetBounds(vRight - vw, CardPadV + RowH * 3 + 14, vw, 22);
+
+                // 滚动区总高度 = 内容底边 + 余量
+                body.AutoScrollMinSize = new Size(0, docTop + docH + 24);
+            };
+            page.Resize += delegate { layout(); };
+
+            OpenSlidePanel(page, pw);
+            layout();
+            selectTab(0);
+            BeginInvoke((MethodInvoker)delegate { layout(); });
+        }
         // ---------------------------------------------------- 第 1 步的辅助逻辑
         void AddSources(string[] paths)
         {
@@ -3416,6 +4939,9 @@ namespace InnoPack
             lstSources.AllowDrop = true;
             lstSources.IntegralHeight = false;
             lstSources.HorizontalScrollbar = true;
+            lstSources.BorderStyle = BorderStyle.None;
+            lstSources.Margin = new Padding(0);
+            lstSources.ItemHeight = 22;
             lstSources.DragEnter += delegate (object s, DragEventArgs e)
             {
                 if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
@@ -3428,8 +4954,7 @@ namespace InnoPack
             lstSources.SelectedIndexChanged += delegate { UpdateButtons(); };
             p.Controls.Add(lstSources);
 
-            btnAddFile = new Button();
-            btnAddFile.Text = Tr("addfile");
+            btnAddFile = NewBtn(Tr("addfile"));
             btnAddFile.Click += delegate
             {
                 OpenFileDialog d = new OpenFileDialog();
@@ -3440,8 +4965,7 @@ namespace InnoPack
             };
             p.Controls.Add(btnAddFile);
 
-            btnAddFolder = new Button();
-            btnAddFolder.Text = Tr("addfolder");
+            btnAddFolder = NewBtn(Tr("addfolder"));
             btnAddFolder.Click += delegate
             {
                 using (FolderBrowserDialog d = new FolderBrowserDialog())
@@ -3452,13 +4976,11 @@ namespace InnoPack
             };
             p.Controls.Add(btnAddFolder);
 
-            btnImport = new Button();
-            btnImport.Text = Tr("import");
+            btnImport = NewBtn(Tr("import"));
             btnImport.Click += delegate { ImportProject(); };
             p.Controls.Add(btnImport);
 
-            btnRemove = new Button();
-            btnRemove.Text = Tr("remove");
+            btnRemove = NewBtn(Tr("remove"));
             btnRemove.Click += delegate
             {
                 int i = lstSources.SelectedIndex;
@@ -3470,13 +4992,11 @@ namespace InnoPack
             };
             p.Controls.Add(btnRemove);
 
-            btnUp = new Button();
-            btnUp.Text = Tr("up");
+            btnUp = NewBtn(Tr("up"));
             btnUp.Click += delegate { MoveItem(-1); };
             p.Controls.Add(btnUp);
 
-            btnDown = new Button();
-            btnDown.Text = Tr("down");
+            btnDown = NewBtn(Tr("down"));
             btnDown.Click += delegate { MoveItem(1); };
             p.Controls.Add(btnDown);
 
@@ -3506,20 +5026,22 @@ namespace InnoPack
             if (lstSources == null || p.ClientSize.Width <= 0) return;
             int W = p.ClientSize.Width, H = p.ClientSize.Height;
             FitHeight(page0Hint, W);
-            int hintH = page0Hint.Height + 4;
-            int bottomH = 26;
+            int hintH = page0Hint.Height + 14;
+            int bottomH = 30;
             page0Bottom.SetBounds(0, Math.Max(0, H - bottomH), W, bottomH);
-            const int btnW = 124, gap = 12;
+            const int btnW = 132, gap = 16, btnH = 38;
             int listW = Math.Max(200, W - btnW - gap);
-            int listH = Math.Max(120, H - hintH - bottomH - 6);
+            int listH = Math.Max(120, H - hintH - bottomH - 10);
             int x = listW + gap, y = hintH;
             lstSources.SetBounds(0, hintH, listW, listH);
-            btnAddFile.SetBounds(x, y, btnW, 32); y += 40;
-            btnAddFolder.SetBounds(x, y, btnW, 32); y += 48;
-            btnRemove.SetBounds(x, y, btnW, 32); y += 40;
-            btnUp.SetBounds(x, y, btnW, 32); y += 40;
-            btnDown.SetBounds(x, y, btnW, 32); y += 48;
-            btnImport.SetBounds(x, y, btnW, 32);
+            // 主操作两个，间距大一点，和次要操作分组
+            btnAddFile.SetBounds(x, y, btnW, btnH); y += btnH + 8;
+            btnAddFolder.SetBounds(x, y, btnW, btnH); y += btnH + 22;
+            btnImport.SetBounds(x, y, btnW, btnH); y += btnH + 22;
+            // 列表内操作
+            btnRemove.SetBounds(x, y, btnW, btnH); y += btnH + 8;
+            btnUp.SetBounds(x, y, btnW, btnH); y += btnH + 8;
+            btnDown.SetBounds(x, y, btnW, btnH);
         }
 
         void UpdateButtons()
@@ -3647,15 +5169,15 @@ namespace InnoPack
             page2IconBox.Click += delegate { BrowseIcon(); };
             page2IconRow.Controls.Add(page2IconBox);
 
-            page2IconPick = new Button();
-            page2IconPick.Text = "选择图标...";
+            page2IconPick = NewBtn("选择图标...");
             page2IconPick.Size = new Size(104, 28);
+            page2IconPick.Font = new Font(Font.FontFamily, 8.5F);
             page2IconPick.Click += delegate { BrowseIcon(); };
             page2IconRow.Controls.Add(page2IconPick);
 
-            page2IconReset = new Button();
-            page2IconReset.Text = "恢复默认";
+            page2IconReset = NewBtn("恢复默认");
             page2IconReset.Size = new Size(104, 28);
+            page2IconReset.Font = new Font(Font.FontFamily, 8.5F);
             page2IconReset.Click += delegate { iconPath = ""; RefreshIconPreview(); };
             page2IconRow.Controls.Add(page2IconReset);
 
@@ -3807,9 +5329,9 @@ namespace InnoPack
             txtOutput.Location = new Point(74, 6);
             page4OutRow.Controls.Add(txtOutput);
 
-            btnBrowseOutput = new Button();
-            btnBrowseOutput.Text = "浏览...";
+            btnBrowseOutput = NewBtn("浏览...");
             btnBrowseOutput.Size = new Size(76, 25);
+            btnBrowseOutput.Font = new Font(Font.FontFamily, 8.5F);
             btnBrowseOutput.Click += delegate { BrowseOutput(); };
             page4OutRow.Controls.Add(btnBrowseOutput);
             p.Controls.Add(page4OutRow);
@@ -3822,25 +5344,22 @@ namespace InnoPack
             progress.Height = 18;
             page4StatusRow.Controls.Add(progress);
 
-            btnOpenOut = new Button();
-            btnOpenOut.Text = "打开输出目录";
+            btnOpenOut = NewBtn("打开输出目录");
             btnOpenOut.Size = new Size(108, 26);
+            btnOpenOut.Font = new Font(Font.FontFamily, 8.5F);
             btnOpenOut.Visible = false;
             btnOpenOut.Click += delegate
             {
                 string dir = builtSetup != null ? System.IO.Path.GetDirectoryName(builtSetup) : txtOutput.Text.Trim();
-                try { Process.Start(dir); } catch { }
+                if (!string.IsNullOrEmpty(builtSetup) && File.Exists(builtSetup)) RevealInExplorer(builtSetup);
+                else if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) { try { Process.Start("explorer.exe", "\"" + dir + "\""); } catch { } }
             };
             page4StatusRow.Controls.Add(btnOpenOut);
 
-            btnGetEnv = new Button();
-            btnGetEnv.Text = "下载缺失环境";
+            btnGetEnv = NewBtn("下载缺失环境");
             btnGetEnv.Size = new Size(128, 26);
+            btnGetEnv.Font = new Font(Font.FontFamily, 8.5F);
             btnGetEnv.Visible = false;
-            btnGetEnv.BackColor = Color.FromArgb(0, 99, 177);
-            btnGetEnv.ForeColor = Color.White;
-            btnGetEnv.FlatStyle = FlatStyle.Flat;
-            btnGetEnv.FlatAppearance.BorderSize = 0;
             btnGetEnv.Click += delegate { DownloadMissing(); };
             page4StatusRow.Controls.Add(btnGetEnv);
             p.Controls.Add(page4StatusRow);
@@ -4216,11 +5735,8 @@ namespace InnoPack
                 Log("并在“设置 - 应用”中登记，可随时卸载。");
                 btnOpenOut.Visible = true;
                 btnOpenOut.BringToFront();
-                DialogResult dr = MessageBox.Show(this, "安装程序已生成：\r\n" + res.SetupExe + "\r\n\r\n是否打开所在目录？", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (dr == DialogResult.Yes)
-                {
-                    try { Process.Start("explorer.exe", "/select,\"" + res.SetupExe + "\""); } catch { }
-                }
+                // 打包成功后直接打开安装程序所在目录并选中它（不运行程序、不弹询问框）
+                RevealInExplorer(res.SetupExe);
             }
             else
             {
@@ -4228,6 +5744,26 @@ namespace InnoPack
                 Log("打包失败，请根据上方日志排查。");
                 MessageBox.Show(this, "打包失败：\r\n\r\n" + LastLines(res.Log, 6) + "\r\n\r\n详细日志请查看程序窗口中的输出信息。", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        /// <summary>
+        /// 在资源管理器中打开文件所在目录并选中该文件（只打开文件夹，绝不运行程序）。
+        /// </summary>
+        static void RevealInExplorer(string file)
+        {
+            if (string.IsNullOrEmpty(file)) return;
+            try
+            {
+                if (File.Exists(file))
+                    Process.Start("explorer.exe", "/select,\"" + file + "\"");
+                else
+                {
+                    string dir = System.IO.Path.GetDirectoryName(file);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                        Process.Start("explorer.exe", "\"" + dir + "\"");
+                }
+            }
+            catch { }
         }
 
         static string LastLines(string s, int n)
@@ -4254,10 +5790,33 @@ namespace InnoPack
             }
         }
 
+        /// <summary>Esc 关闭滑入面板；面板打开时拦截其它快捷键，避免误触主界面</summary>
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (slideOpen)
+            {
+                if (e.KeyCode == Keys.Escape) { CloseSlidePanel(); e.Handled = true; return; }
+            }
+            base.OnKeyDown(e);
+        }
+
     }
 
     static class Program
     {
+        /// <summary>把设置里手动指定的编译器路径交给查找逻辑（CLI 模式也要用）</summary>
+        static void ApplySavedCompilerPaths()
+        {
+            try
+            {
+                MainForm.AppSettings st = MainForm.LoadSettingsPublic();
+                SetupBuilder.CustomIscc = st.IsccPath ?? "";
+                SetupBuilder.CustomWixDll = st.WixDllPath ?? "";
+                SetupBuilder.CustomDotnet = st.DotnetPath ?? "";
+            }
+            catch { }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -4270,12 +5829,14 @@ namespace InnoPack
             };
             if (args.Length > 0 && args[0] == "--find-iscc")
             {
+                ApplySavedCompilerPaths();
                 string p = SetupBuilder.FindIscc();
                 Console.WriteLine(p == null ? "" : p);
                 return;
             }
             if (args.Length > 0 && args[0] == "--find-wix")
             {
+                ApplySavedCompilerPaths();
                 string[] w = SetupBuilder.FindWix();
                 Console.WriteLine(w == null ? "" : (w[0] + " | " + w[1]));
                 return;
@@ -4289,7 +5850,88 @@ namespace InnoPack
                 Environment.Exit(RunCliBuild(args));
                 return;
             }
+            if (args.Length > 0 && args[0] == "--ui-shot")
+            {
+                // 调试用：把每个步骤页渲染成 PNG，便于检查界面与动画状态
+                RunUiShot(args);
+                return;
+            }
             Application.Run(new MainForm());
+        }
+
+        /// <summary>调试用：等滑入动画真正走完</summary>
+        static void WaitSlideDone(MainForm f)
+        {
+            for (int k = 0; k < 240; k++)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(16);
+                if (f.SlideDonePublic) break;
+            }
+            for (int k = 0; k < 10; k++) { Application.DoEvents(); System.Threading.Thread.Sleep(10); }
+        }
+
+        /// <summary>调试用：等关闭动画真正结束</summary>
+        static void WaitSlideClosed(MainForm f)
+        {
+            for (int k = 0; k < 240; k++)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(16);
+                if (!f.SlideBusyPublic) break;
+            }
+            for (int k = 0; k < 6; k++) { Application.DoEvents(); System.Threading.Thread.Sleep(10); }
+        }
+
+        static void RunUiShot(string[] args)
+        {
+            string dir = args.Length > 1 ? args[1] : Path.GetTempPath();
+            string theme = args.Length > 2 ? args[2] : "white";
+            Directory.CreateDirectory(dir);
+            MainForm f = new MainForm();
+            f.SetThemePublic(theme);
+            f.Show();
+            f.Activate();
+            Application.DoEvents();
+
+            // 六个步骤页
+            for (int i = 0; i < 6; i++)
+            {
+                f.GoStepPublic(i);
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(420);
+                Application.DoEvents();
+                using (Bitmap b = new Bitmap(f.Width, f.Height))
+                {
+                    f.RenderFormPublic(b);
+                    b.Save(Path.Combine(dir, "step" + i + "_" + theme + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+
+            // 设置面板 / 关于面板（等到完全滑入再拍）
+            f.GoStepPublic(0);
+            Application.DoEvents();
+            f.OpenSettingsPublic();
+            WaitSlideDone(f);
+            using (Bitmap b = new Bitmap(f.Width, f.Height))
+            {
+                f.RenderFormPublic(b);
+                b.Save(Path.Combine(dir, "panel_settings_" + theme + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            f.ClosePanelPublic();
+            WaitSlideClosed(f);
+
+            f.OpenAboutPublic();
+            WaitSlideDone(f);
+            using (Bitmap b = new Bitmap(f.Width, f.Height))
+            {
+                f.RenderFormPublic(b);
+                b.Save(Path.Combine(dir, "panel_about_" + theme + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            f.ClosePanelPublic();
+            WaitSlideClosed(f);
+
+            f.Close();
         }
 
         static int RunCliBuild(string[] args)
@@ -4297,6 +5939,8 @@ namespace InnoPack
             try
             {
                 if (args.Length < 2) { Console.Error.WriteLine("缺少参数文件"); return 2; }
+                // CLI 构建也要尊重设置里手动指定的编译器路径
+                ApplySavedCompilerPaths();
                 System.Xml.XmlDocument doc = new System.Xml.XmlDocument();
                 doc.Load(args[1]);
                 System.Xml.XmlElement rq = doc.DocumentElement;

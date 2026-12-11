@@ -13,6 +13,9 @@ BYZCSetupMaker 打包时需要两个外部工具：
   Compiler\InnoSetup\ISCC.exe
   Compiler\WiX\wix.dll      （配合 .NET 6+ 运行时的 dotnet.exe）
 
+也可以在程序的「设置 - 构建环境」里手动填写 ISCC.exe、wix.dll 与 dotnet.exe 的路径，
+填写后优先使用指定路径，配置保存在 %APPDATA%\InnoPack\settings.ini。
+
 如果都不存在，程序会按“注册表 → Program Files → PATH”的顺序查找系统已安装版本；
 仍然找不到时，界面上的“检测环境完整性”与“下载缺失环境”可一键下载安装。
 
@@ -48,6 +51,13 @@ WiX 约 9 MB），不适合直接提交进源码仓库：
    Compiler\InnoSetup\ 与 Compiler\WiX\。
 2. 把 Inno Setup 的 license.txt 复制为 Compiler\InnoSetup\license.txt，
    并保留其中的版权声明原文（不可修改）。
-3. 运行 build.ps1 生成 InnoPack 的自安装程序
-   （build\make_installer.iss 会把 Compiler 目录一起封进去）。
+3. 编译并手动封装 BYZCSetupMaker 自身的安装程序：
+
+   ```
+   powershell -ExecutionPolicy Bypass -File build.ps1
+   Compiler\InnoSetup\ISCC.exe build\make_installer.iss
+   ```
+
+   build\make_installer.iss 会把 BYZCSetupMaker.exe、docs 文档与 Compiler 目录
+   一起封进去；build.ps1 只编译 exe，不会自动调用它。
 4. 发布前再核对一次两个第三方许可的最新版本，它们可能随版本更新。
